@@ -312,7 +312,8 @@ one href.
 | Request | Answer |
 |---|---|
 | `PUT` of a task or journal (`VTODO`, `VJOURNAL`), or creating a calendar that holds only tasks | 403 `supported-calendar-component` |
-| `PUT` of an iCalendar object with a `METHOD` property, with several UIDs, or that is not iCalendar | 403 `valid-calendar-data` |
+| `PUT` of data that is not valid iCalendar, including an object without a UID and an event, a recurring master or an override, without a `DTSTART` | 403 `valid-calendar-data` |
+| `PUT` of an iCalendar object with a `METHOD` property, with several UIDs, or with several component types | 403 `valid-calendar-object-resource` |
 | `PUT` of a vCard 2.1 card | 403 `supported-address-data` |
 | `PUT` of an object whose UID another object in the collection already uses | 409 `no-uid-conflict`, with the other object's href |
 | `PUT` with a `Content-Type` that is not a calendar or contact type | 415 |
@@ -329,6 +330,8 @@ one href.
 <!-- claim: TestCreateWithoutEventsIsRefused -->
 <!-- claim: TestPutUIDConflict -->
 <!-- claim: TestReportDispatch -->
+<!-- claim: TestPutEventWithoutStart -->
+<!-- claim: TestStoredEventWithoutStartIsStillServed -->
 Sharing, invitations, free-busy lookups, quotas and push notifications are not
 implemented, and their properties are reported as absent. A store can still
 hand a collection to a caller with less than full access; see Access levels

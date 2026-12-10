@@ -114,8 +114,12 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, t target, ow
 	case errors.Is(err, ical.ErrUnsupportedComponent):
 		dav.WriteError(w, dav.Forbidden(dav.SupportedCalendarComponent))
 		return
+	case errors.Is(err, ical.ErrRestriction):
+		// Valid iCalendar that breaks an RFC 4791 section 4.1 restriction.
+		dav.WriteError(w, dav.Forbidden(dav.ValidCalendarObjectResource))
+		return
 	case err != nil:
-		// ErrInvalid and ErrUID both break valid-calendar-data.
+		// The rest breaks RFC 5545, including a VEVENT without DTSTART.
 		dav.WriteError(w, dav.Forbidden(dav.ValidCalendarData))
 		return
 	}

@@ -34,7 +34,7 @@ type Object struct {
 // same input, with no limit on the number of lines; the caller bounds the
 // size of the file. It does not apply the rules of Validate, so an object
 // may still be refused by Validate, for instance when it mixes component
-// types or has no UID.
+// types, has no UID or has a VEVENT without DTSTART.
 func Split(data []byte) ([]Object, error) {
 	// Lines are at least one byte, so this never cuts the file short.
 	cal, err := parse(data, contentline.Limits{MaxLines: len(data) + 1})

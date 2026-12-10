@@ -1038,3 +1038,30 @@ func TestFreeBusyQueryIsUnsupported(t *testing.T) {
 		t.Errorf("free-busy-query: %d %s", rec.Code, rec.Body)
 	}
 }
+
+// An object stored before DTSTART became required stays readable: only new
+// writes are checked.
+func TestStoredEventWithoutStartIsStillServed(t *testing.T) {
+	f := newFixture(t)
+	body := wrapCal("BEGIN:VEVENT\r\nUID:old\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:old\r\nEND:VEVENT\r\n")
+	f.put(t, "old.ics", body)
+
+	req := httptest.NewRequest("GET", calURL+"old.ics", nil)
+	rec := httptest.NewRecorder()
+	f.h.ServeHTTP(rec, req)
+	wantStatus(t, rec, 200)
+	if rec.Body.String() != body {
+		t.Errorf("GET body = %q", rec.Body.String())
+	}
+
+	rec = f.report(calURL, query(evFilter("")))
+	wantStatus(t, rec, 207)
+	if !strings.Contains(rec.Body.String(), "old.ics") {
+		t.Errorf("calendar-query does not list old.ics: %q", rec.Body.String())
+	}
+	rec = f.report(calURL, multiget(hrefEl(calURL+"old.ics")))
+	wantStatus(t, rec, 207)
+	if !strings.Contains(rec.Body.String(), "SUMMARY:old") {
+		t.Errorf("multiget does not return old.ics: %q", rec.Body.String())
+	}
+}
