@@ -323,8 +323,8 @@ func TestMatchFilterAlarmWithConditions(t *testing.T) {
 			t.Errorf("%s at %s = %v, %v; want %v", tt.action, tt.start.Format(time.Kitchen), got, err, tt.want)
 		}
 	}
-	// A VALARM elsewhere than in a top-level VEVENT has no relative
-	// triggers; absolute ones still count.
+	// A VALARM in a top-level VTODO has relative triggers too, off its
+	// DTSTART, and absolute ones.
 	todo := mustCal(t, "BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260310T090000Z\r\n"+
 		valarm("TRIGGER:-PT15M")+"\r\n"+valarm("TRIGGER;VALUE=DATE-TIME:20260311T080000Z")+"\r\nEND:VTODO\r\n")
 	todoAlarms := func(start time.Time) *CompFilter {
@@ -332,8 +332,8 @@ func TestMatchFilterAlarmWithConditions(t *testing.T) {
 			{Name: "VALARM", TimeRange: &TimeRange{Start: start, End: min1(start)}},
 		}}}}
 	}
-	if ok, _ := todo.MatchFilter(todoAlarms(at(2026, 3, 10, 8, 45)), MatchOptions{}); ok {
-		t.Error("VTODO relative alarm matched")
+	if ok, _ := todo.MatchFilter(todoAlarms(at(2026, 3, 10, 8, 45)), MatchOptions{}); !ok {
+		t.Error("VTODO relative alarm did not match")
 	}
 	if ok, _ := todo.MatchFilter(todoAlarms(at(2026, 3, 11, 8, 0)), MatchOptions{}); !ok {
 		t.Error("VTODO absolute alarm did not match")

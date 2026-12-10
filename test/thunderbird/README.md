@@ -19,7 +19,7 @@ uses Thunderbird's own code to add the address book and the calendar, then:
 
 It needs the Thunderbird application, so it is not part of CI. Last run: Thunderbird
 159.0 on macOS, 27 checks passed, none failed. One known limitation is reported, not
-failed: Thunderbird refuses to create a task, because the server stores events only.
+failed: Thunderbird refuses to create a task, because the default calendar takes events only.
 
 ## Run it
 

@@ -19,7 +19,7 @@ func stamp(t time.Time) string { return t.UTC().Format("20060102T150405Z") }
 // either, so an error counts as false.
 func occursInBoth(t *testing.T, cal *Calendar, win Range) bool {
 	t.Helper()
-	got, gerr := cal.occursIn(nil, nil, win)
+	got, gerr := cal.occursIn(nil, nil, win, "VEVENT")
 	occs, werr := cal.Occurrences(nil, nil, win)
 	newB, oldB := gerr == nil && got, werr == nil && len(occs) > 0
 	if newB != oldB {
@@ -42,7 +42,7 @@ func TestOccursInStopsAtTheFirstHit(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			steps := stepsOf(func() {
-				if ok, err := cal.occursIn(nil, nil, win); err != nil || !ok {
+				if ok, err := cal.occursIn(nil, nil, win, "VEVENT"); err != nil || !ok {
 					t.Fatalf("occursIn = %v, %v", ok, err)
 				}
 			})
@@ -325,7 +325,7 @@ func TestOccursInStepLimitIsAnError(t *testing.T) {
 	lines = append(lines, "EXDATE:"+strings.Join(ex, ","))
 	cal := mustCal(t, vevent(lines...))
 	win := Range{Start: at(2026, 1, 5, 0, 0), End: at(2027, 1, 1, 0, 0)}
-	if _, err := cal.occursIn(nil, nil, win); err == nil {
+	if _, err := cal.occursIn(nil, nil, win, "VEVENT"); err == nil {
 		t.Error("no error from a walk past the step limit")
 	}
 	if occursInBoth(t, cal, win) {

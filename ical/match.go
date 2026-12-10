@@ -34,9 +34,18 @@ const maxAlarmSpan = time.Duration(maxWindowYears) * 8766 * time.Hour
 // MatchFilter reports whether the calendar object satisfies the
 // calendar-query filter f, whose outer element names VCALENDAR. It answers
 // as Matches does, with the same errors, limits and reading of values,
-// except that a time range on a VALARM is tested against the alarm's
-// trigger times as RFC 4791, section 9.9, asks, and that the work this
-// takes is bounded by an error wrapping ErrMatchTooLarge (see below):
+// except that a time range on a VTODO or a VALARM is tested as RFC 4791,
+// section 9.9, asks, and that the work alarms take is bounded by an error
+// wrapping ErrMatchTooLarge (see below).
+//
+// A time range on a VTODO at the top level of the object holds when one of
+// its instances overlaps the range by the VTODO table of section 9.9, as
+// OccurrencesOf describes: a property of the whole object, as for a VEVENT.
+// A VTODO whose recurrence cannot be expanded (see ErrRecurrence) matches
+// no time range but one with both sides open. Matches still matches no
+// VTODO time range.
+//
+// A time range on a VALARM is tested against the alarm's trigger times:
 //
 //	A VALARM component is said to overlap a given time range if the
 //	following condition holds:
@@ -47,25 +56,29 @@ const maxAlarmSpan = time.Duration(maxWindowYears) * 8766 * time.Hour
 // The trigger times follow RFC 5545, sections 3.6.6 and 3.8.6.3:
 //
 //   - A TRIGGER with VALUE=DATE-TIME triggers once at that time, whatever
-//     the event, recurring or not. A TRIGGER without VALUE that is not a
+//     the event or to-do, recurring or not. A TRIGGER without VALUE that is not a
 //     duration but a date-time is read the same way. A DATE, or a value
 //     that does not parse, never triggers.
 //   - A duration triggers relative to the start of each instance of the
-//     event, or to its end with RELATED=END. The instances are those of
-//     Occurrences, so every instance counts, overrides replace the alarms
-//     of the instances they override, and a THISANDFUTURE override gives
-//     its alarms to the later instances it reaches. The end is DTEND, or
-//     DTSTART plus DURATION. RFC 5545, section 3.8.6.3, requires one of
-//     them for RELATED=END; an event with neither is read leniently with
-//     the effective end of RFC 4791, section 9.9: DTSTART for a date-time,
-//     the next day for a DATE. An all-day event triggers relative to
-//     midnight in Floating.
+//     event or to-do, or to its end with RELATED=END. The instances are
+//     those of OccurrencesOf, so every instance counts, overrides replace
+//     the alarms of the instances they override, and a THISANDFUTURE
+//     override gives its alarms to the later instances it reaches. The
+//     start is DTSTART. The end of an event is DTEND, or DTSTART plus
+//     DURATION; of a to-do, DUE, or DTSTART plus DURATION (RFC 5545,
+//     section 3.8.6.3). That section requires them; an event without an
+//     end is read leniently with the effective end of RFC 4791, section
+//     9.9: DTSTART for a date-time, the next day for a DATE. A to-do
+//     without an end ends at DTSTART. A to-do without DTSTART triggers
+//     only RELATED=END alarms, off its DUE, and one with neither DTSTART
+//     nor DUE triggers no relative alarm. An all-day event or a DATE
+//     to-do triggers relative to midnight in Floating.
 //   - The weeks and days of the duration are nominal (RFC 5545, section
 //     3.3.6): they are added on the wall clock of the zone of the time
-//     the alarm is relative to, DTSTART's or DTEND's, and the hours,
-//     minutes and seconds after them as exact time. TRIGGER:-P1D on an
-//     event at 10:00 triggers at 10:00 the day before, also across a
-//     change of offset.
+//     the alarm is relative to, DTSTART's, or DTEND's (DUE's in a to-do),
+//     and the hours, minutes and seconds after them as exact time.
+//     TRIGGER:-P1D on an event at 10:00 triggers at 10:00 the day before,
+//     also across a change of offset.
 //   - With both REPEAT and DURATION, the alarm triggers REPEAT more times,
 //     each DURATION after the first trigger times the repetition, the
 //     days again nominal. Without one of them, or with a DURATION that is
@@ -73,15 +86,14 @@ const maxAlarmSpan = time.Duration(maxWindowYears) * 8766 * time.Hour
 //     the first trigger are not considered.
 //
 // Only a VALARM in a VEVENT or a VTODO matches a time range (RFC 5545,
-// section 3.6.6). Relative triggers are read for a VALARM in a VEVENT at
-// the top level of the object. Relative triggers in a VTODO are not
-// supported yet and match nothing; a later release will add them. A VEVENT
-// whose recurrence cannot be expanded (see ErrRecurrence) has no relative
-// triggers.
+// section 3.6.6). Relative triggers are read for a VALARM in a VEVENT or a
+// VTODO at the top level of the object. A VEVENT or VTODO whose recurrence
+// cannot be expanded (see ErrRecurrence) has no relative triggers.
 //
-// The instances for relative alarms are expanded per time range and per
-// class of look-back (see alarmCluster), at most 16 times, each with the
-// limits of Occurrences: at most 100 years and 10,000 instances. Absolute
+// The instances for relative alarms are expanded per time range, per
+// component (VEVENT or VTODO) and per class of look-back (see
+// alarmCluster), at most 16 times for each, each with the limits of
+// OccurrencesOf: at most 100 years and 10,000 instances. Absolute
 // and non-repeating alarms are tried before repeating ones. One call
 // spends at most 1,048,576 units of work on trigger times, an exact shift
 // costing 1 and a shift by nominal days 16; if that runs out before a
@@ -137,8 +149,9 @@ var alarmEventScans atomic.Int64
 // that check how much work a query does.
 var alarmExpansions atomic.Int64
 
-// alarmPlan says, for one time range, which cluster each relative alarm of
-// the top-level VEVENTs belongs to.
+// alarmPlan says, for one time range and one component, VEVENT or VTODO,
+// which cluster each relative alarm of the top-level components of that
+// name belongs to.
 type alarmPlan struct {
 	cluster  map[*Component]int
 	clusters []*alarmCluster
@@ -149,6 +162,7 @@ type alarmPlan struct {
 // Their instances are expanded once, over the union of their ranges, and
 // grouped by the component they come from: nil for the master's own.
 type alarmCluster struct {
+	comp     string
 	win      Range
 	expanded bool
 	err      error
@@ -283,7 +297,11 @@ func (m *matcher) alarmIn(alarm, parent *Component, tr TimeRange) bool {
 		// any specified repeating instances."
 		return m.firesIn(m.res.Instant(trig.at, m.floating), trig.at, rep, tr)
 	}
-	events := m.eventsForAlarms()
+	comp, ok := timedComponent(parent.Name)
+	if !ok {
+		return false
+	}
+	events := m.eventsForAlarms(comp)
 	if !events.set[parent] {
 		return false
 	}
@@ -292,7 +310,7 @@ func (m *matcher) alarmIn(alarm, parent *Component, tr TimeRange) bool {
 		// A second master is ignored, as in Occurrences.
 		return false
 	}
-	cl := m.alarmCluster(alarm, tr)
+	cl := m.alarmCluster(alarm, comp, tr)
 	if cl == nil || cl.err != nil {
 		return false
 	}
@@ -316,9 +334,14 @@ func (m *matcher) alarmIn(alarm, parent *Component, tr TimeRange) bool {
 	startZone := zoneOf(parent, "DTSTART", zoneOf(parent, "RECURRENCE-ID", Value{UTC: true}))
 	zone := startZone
 	if trig.end {
-		zone = zoneOf(parent, "DTEND", startZone)
+		zone = zoneOf(parent, endProp(parent), startZone)
 	}
 	for _, in := range insts[lo:max(lo, hi)] {
+		// A to-do without DTSTART has no start to trigger from, only its
+		// DUE as end; one with neither has no time at all.
+		if in.row.untimed() || in.row == rowDue && !trig.end {
+			continue
+		}
 		if !m.charge(shiftCost(trig.days)) {
 			return false
 		}
@@ -369,8 +392,9 @@ func lookBackClass(d time.Duration) int {
 	return 0
 }
 
-// alarmCluster returns the expanded cluster of a relative alarm for tr,
-// or nil when the alarm is not one of the top-level VEVENTs'.
+// alarmCluster returns the expanded cluster of a relative alarm of a
+// top-level comp, VEVENT or VTODO, for tr, or nil when the alarm is not one
+// of theirs.
 //
 // The instances of a cluster are expanded over the union of the ranges of
 // its alarms, and an expansion keeps the earliest 10,000 instances of its
@@ -380,13 +404,13 @@ func lookBackClass(d time.Duration) int {
 // So alarms are grouped by look-back: the offset of the trigger plus the
 // span of the repetitions, in classes of a factor of two. Of more than
 // maxAlarmClusters classes, the closest neighbours are merged.
-func (m *matcher) alarmCluster(alarm *Component, tr TimeRange) *alarmCluster {
-	key := TimeRange{Start: tr.Start.Round(0).UTC(), End: tr.End.Round(0).UTC()}
+func (m *matcher) alarmCluster(alarm *Component, comp string, tr TimeRange) *alarmCluster {
+	key := occursKey{comp, TimeRange{Start: tr.Start.Round(0).UTC(), End: tr.End.Round(0).UTC()}}
 	plan, ok := m.alarmPlans[key]
 	if !ok {
-		plan = m.planAlarms(key)
+		plan = m.planAlarms(comp, key.tr)
 		if m.alarmPlans == nil {
-			m.alarmPlans = map[TimeRange]*alarmPlan{}
+			m.alarmPlans = map[occursKey]*alarmPlan{}
 		}
 		m.alarmPlans[key] = plan
 	}
@@ -399,7 +423,7 @@ func (m *matcher) alarmCluster(alarm *Component, tr TimeRange) *alarmCluster {
 		cl.expanded = true
 		alarmExpansions.Add(1)
 		var insts []instance
-		insts, cl.err = m.cal.instances(m.res, m.floating, cl.win)
+		insts, cl.err = m.cal.instances(m.res, m.floating, cl.win, cl.comp)
 		cl.by = map[*Component][]instance{}
 		for _, in := range insts {
 			cl.by[in.override] = append(cl.by[in.override], in)
@@ -409,9 +433,9 @@ func (m *matcher) alarmCluster(alarm *Component, tr TimeRange) *alarmCluster {
 	return cl
 }
 
-// planAlarms groups the relative alarms of the top-level VEVENTs for tr;
-// see alarmCluster.
-func (m *matcher) planAlarms(tr TimeRange) *alarmPlan {
+// planAlarms groups the relative alarms of the top-level components named
+// comp for tr; see alarmCluster.
+func (m *matcher) planAlarms(comp string, tr TimeRange) *alarmPlan {
 	type class struct {
 		key    int
 		win    Range
@@ -419,7 +443,7 @@ func (m *matcher) planAlarms(tr TimeRange) *alarmPlan {
 	}
 	var classes []*class
 	byKey := map[int]*class{}
-	for _, ev := range m.eventsForAlarms().list {
+	for _, ev := range m.eventsForAlarms(comp).list {
 		for _, a := range ev.Comps("VALARM") {
 			trig, ok := readTrigger(a)
 			if !ok || trig.abs {
@@ -454,7 +478,7 @@ func (m *matcher) planAlarms(tr TimeRange) *alarmPlan {
 	}
 	plan := &alarmPlan{cluster: map[*Component]int{}}
 	for i, c := range classes {
-		plan.clusters = append(plan.clusters, &alarmCluster{win: c.win})
+		plan.clusters = append(plan.clusters, &alarmCluster{comp: comp, win: c.win})
 		for _, a := range c.alarms {
 			plan.cluster[a] = i
 		}
@@ -478,25 +502,30 @@ func unionRange(a, b Range) Range {
 	return a
 }
 
-// eventsForAlarms returns the top-level VEVENTs, as a list and as a set,
-// and the master among them: the first without RECURRENCE-ID. They are
-// found once per call, however many alarms ask.
-func (m *matcher) eventsForAlarms() *alarmEvents {
-	if m.alarmEvents == nil {
+// eventsForAlarms returns the top-level components named comp, VEVENT or
+// VTODO, as a list and as a set, and the master among them: the first
+// without RECURRENCE-ID. They are found once per call and component,
+// however many alarms ask.
+func (m *matcher) eventsForAlarms(comp string) *alarmEvents {
+	if m.alarmEvents[comp] == nil {
 		alarmEventScans.Add(1)
-		e := &alarmEvents{list: m.cal.Comps("VEVENT"), set: map[*Component]bool{}}
+		e := &alarmEvents{list: m.cal.Comps(comp), set: map[*Component]bool{}}
 		for _, ev := range e.list {
 			e.set[ev] = true
 			if e.master == nil && ev.Prop("RECURRENCE-ID") == nil {
 				e.master = ev
 			}
 		}
-		m.alarmEvents = e
+		if m.alarmEvents == nil {
+			m.alarmEvents = map[string]*alarmEvents{}
+		}
+		m.alarmEvents[comp] = e
 	}
-	return m.alarmEvents
+	return m.alarmEvents[comp]
 }
 
-// alarmEvents are the top-level VEVENTs of a calendar and its master.
+// alarmEvents are the top-level VEVENTs, or VTODOs, of a calendar and
+// their master.
 type alarmEvents struct {
 	list   []*Component
 	set    map[*Component]bool

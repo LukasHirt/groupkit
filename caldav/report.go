@@ -240,7 +240,7 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 			}
 			if flt != nil {
 				// Floating times are read in UTC. MatchFilter also tests
-				// VALARM time ranges against the trigger times (RFC 4791,
+				// VTODO time ranges and VALARM trigger times (RFC 4791,
 				// section 9.9).
 				ok, err := cal.MatchFilter(flt, ical.MatchOptions{Floating: time.UTC})
 				if errors.Is(err, ical.ErrMatchTooLarge) {

@@ -52,9 +52,10 @@ const (
 // instants; a zero one leaves that side open. End must not be before Start.
 // A zero time.Time is open, so the instant 0001-01-01T00:00:00Z cannot be
 // asked for; callers move such a bound by a nanosecond. On a VEVENT
-// comp-filter a recurring event is expanded over at most 100 years, from the
-// later of the range start and its DTSTART (see Calendar.Occurrences); a
-// range with both sides open matches every VEVENT.
+// comp-filter, and with Calendar.MatchFilter on a VTODO one, a recurring
+// component is expanded over at most 100 years, from the later of the range
+// start and its DTSTART (see Calendar.OccurrencesOf); a range with both
+// sides open matches every VEVENT, and with MatchFilter every VTODO.
 type TimeRange struct {
 	// Start and End bound the range. A zero value leaves that side open.
 	Start, End time.Time
@@ -129,8 +130,10 @@ type PropFilter struct {
 // overrides) the Props of the filter may be satisfied by a different VEVENT
 // than the occurrence in the range. A TimeRange with both sides open
 // matches every VEVENT. With Calendar.Matches, a TimeRange on any other
-// component, VTODO and VALARM included, matches nothing; Calendar.MatchFilter
-// also tests one on a VALARM against the alarm's trigger times. A filter
+// component, VTODO and VALARM included, matches nothing. Calendar.MatchFilter
+// also tests one on a top-level VTODO, by the VTODO table of RFC 4791,
+// section 9.9, against every instance (see Calendar.OccurrencesOf), and one
+// on a VALARM against the alarm's trigger times. A filter
 // holds at most 16 comp-filter time ranges, since each distinct one expands
 // the object's recurrences.
 type CompFilter struct {
@@ -280,8 +283,9 @@ func (tm *TextMatch) validate() error {
 // Each value is folded once per collation for text matches, and one call
 // folds at most 64 MiB; past that, no text match holds, negated or not.
 // Matches only reads c, so concurrent calls on one Calendar are safe. A nil
-// Calendar matches nothing. A time range on a VALARM matches nothing here;
-// MatchFilter tests it against the alarm's trigger times.
+// Calendar matches nothing. A time range on a VALARM or a VTODO matches
+// nothing here; MatchFilter tests the one against the alarm's trigger times
+// and the other against the task's instances.
 func (c *Calendar) Matches(f *CompFilter, floating *time.Location) (bool, error) {
 	if err := f.Validate(); err != nil {
 		return false, err
@@ -299,15 +303,17 @@ type matcher struct {
 	res      *Resolver
 	floating *time.Location
 	// alarms is set by MatchFilter: a VALARM time range is tested against
-	// the alarm's trigger times instead of matching nothing.
+	// the alarm's trigger times, and a VTODO one by the VTODO table of RFC
+	// 4791, section 9.9, instead of matching nothing.
 	alarms bool
-	// events caches whether the calendar's VEVENTs occur in a range.
-	events map[TimeRange]bool
-	// alarmPlans caches, by time range, the VEVENT instances relative
+	// occurs caches whether the calendar's VEVENTs, or VTODOs, occur in a
+	// range.
+	occurs map[occursKey]bool
+	// alarmPlans caches, by component and time range, the instances relative
 	// alarms trigger from. fires counts the work spent on trigger times,
 	// against maxAlarmFires, and exhausted is set once it is spent.
-	alarmPlans  map[TimeRange]*alarmPlan
-	alarmEvents *alarmEvents
+	alarmPlans  map[occursKey]*alarmPlan
+	alarmEvents map[string]*alarmEvents
 	fires       int
 	exhausted   bool
 	// collations caches collation.Get by name.
@@ -353,7 +359,12 @@ func (m *matcher) component(comp, parent *Component, f *CompFilter) bool {
 	}
 	switch {
 	case parent == &m.cal.Component && contentline.EqualFoldASCII(comp.Name, "VEVENT"):
-		return m.eventsIn(*f.TimeRange)
+		return m.occursIn("VEVENT", *f.TimeRange)
+	case m.alarms && parent == &m.cal.Component && isTodo(comp):
+		// RFC 4791, section 9.9: "A VTODO component is said to overlap a
+		// given time range if the condition for the corresponding component
+		// state specified in the table below is satisfied."
+		return m.occursIn("VTODO", *f.TimeRange)
 	case m.alarms && contentline.EqualFoldASCII(comp.Name, "VALARM") && parent != nil &&
 		// RFC 5545, section 3.6.6: "The "VALARM" calendar component MUST
 		// only appear within either a "VEVENT" or "VTODO" calendar
@@ -383,24 +394,30 @@ func (m *matcher) child(parent *Component, f *CompFilter) bool {
 	return false
 }
 
-// eventsIn reports whether the calendar's VEVENTs have an occurrence that
-// overlaps tr, stopping at the first one. A recurrence that cannot be
-// expanded has none.
-func (m *matcher) eventsIn(tr TimeRange) bool {
+// occursKey names a component, VEVENT or VTODO, and a time range.
+type occursKey struct {
+	comp string
+	tr   TimeRange
+}
+
+// occursIn reports whether the calendar's components named comp, VEVENT or
+// VTODO, have an occurrence that overlaps tr, stopping at the first one. A
+// recurrence that cannot be expanded has none.
+func (m *matcher) occursIn(comp string, tr TimeRange) bool {
 	if tr.Start.IsZero() && tr.End.IsZero() {
 		return true
 	}
 	// Strip monotonic readings and locations so equal instants share a key.
-	key := TimeRange{Start: tr.Start.Round(0).UTC(), End: tr.End.Round(0).UTC()}
-	if hit, ok := m.events[key]; ok {
+	key := occursKey{comp, TimeRange{Start: tr.Start.Round(0).UTC(), End: tr.End.Round(0).UTC()}}
+	if hit, ok := m.occurs[key]; ok {
 		return hit
 	}
-	hit, err := m.cal.occursIn(m.res, m.floating, Range(key))
+	hit, err := m.cal.occursIn(m.res, m.floating, Range(key.tr), comp)
 	hit = err == nil && hit
-	if m.events == nil {
-		m.events = map[TimeRange]bool{}
+	if m.occurs == nil {
+		m.occurs = map[occursKey]bool{}
 	}
-	m.events[key] = hit
+	m.occurs[key] = hit
 	return hit
 }
 

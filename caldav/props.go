@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/LukasHirt/groupkit/internal/contentline"
 	"github.com/LukasHirt/groupkit/internal/dav"
 	"github.com/LukasHirt/groupkit/store"
 )
@@ -21,24 +22,49 @@ const icalContentType = "text/calendar; charset=utf-8"
 // servedComponents the components the engine accepts and answers queries for.
 var (
 	defaultComponents = []string{"VEVENT"}
-	servedComponents  = []string{"VEVENT"}
+	servedComponents  = []string{"VEVENT", "VTODO"}
 )
 
 // advertisedComponents returns the supported-calendar-component-set of a
-// calendar: the stored set limited to the components the engine serves, or
-// the default when that leaves none. A client is never told it may write a
-// component that every PUT would refuse.
+// calendar (RFC 4791 section 5.2.3): the stored set limited to the
+// components the engine serves, or the default when that leaves none. PUT
+// accepts exactly this set, so a client is never told it may write a
+// component that every PUT would refuse, and a calendar stored without a set,
+// or with none the engine serves, keeps taking events only.
+//
+// Names are compared case-insensitively, as iCalendar names are (RFC 5545
+// section 2), and advertised in their canonical upper-case form, once each.
 func advertisedComponents(stored []string) []string {
 	var out []string
 	for _, c := range stored {
-		if slices.Contains(servedComponents, c) {
-			out = append(out, c)
+		if s, ok := servedName(c); ok && !slices.Contains(out, s) {
+			out = append(out, s)
 		}
 	}
 	if len(out) == 0 {
 		return defaultComponents
 	}
 	return out
+}
+
+// servedName returns the canonical name of a served component that matches
+// c case-insensitively.
+func servedName(c string) (string, bool) {
+	for _, s := range servedComponents {
+		if contentline.EqualFoldASCII(s, c) {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+// servesAny reports whether set holds a component the engine serves,
+// compared case-insensitively.
+func servesAny(set []string) bool {
+	return slices.ContainsFunc(set, func(c string) bool {
+		_, ok := servedName(c)
+		return ok
+	})
 }
 
 // homePrivileges are the privileges on a calendar home, which is always the

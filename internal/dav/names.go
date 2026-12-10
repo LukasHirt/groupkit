@@ -75,6 +75,7 @@ var (
 	Set                     = N(NSDAV, "set")
 	Remove                  = N(NSDAV, "remove")
 	MkCol                   = N(NSDAV, "mkcol")
+	MkColResponse           = N(NSDAV, "mkcol-response")
 	PropFindEl              = N(NSDAV, "propfind")
 	PrincipalCollectionSet  = N(NSDAV, "principal-collection-set")
 	ValidResourceType       = N(NSDAV, "valid-resourcetype")

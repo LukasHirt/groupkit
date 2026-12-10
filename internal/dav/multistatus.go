@@ -166,19 +166,7 @@ func writeResponse(w *Writer, r Response) {
 		writeStatus(w, r.Status)
 	}
 	for _, ps := range r.Propstats {
-		w.Start(PropstatEl)
-		w.Start(PropEl)
-		for _, p := range ps.Props {
-			writeProp(w, p)
-		}
-		w.End()
-		writeStatus(w, ps.Status)
-		if ps.Error != nil && ps.Error.Precondition != (xml.Name{}) {
-			w.Start(ErrorEl)
-			writePrecondition(w, ps.Error)
-			w.End()
-		}
-		w.End()
+		writePropstat(w, ps)
 	}
 	if r.Error != nil && r.Error.Precondition != (xml.Name{}) {
 		w.Start(ErrorEl)
@@ -186,6 +174,132 @@ func writeResponse(w *Writer, r Response) {
 		w.End()
 	}
 	w.End()
+}
+
+// writePropstat writes one DAV:propstat.
+func writePropstat(w *Writer, ps Propstat) {
+	w.Start(PropstatEl)
+	w.Start(PropEl)
+	for _, p := range ps.Props {
+		writeProp(w, p)
+	}
+	w.End()
+	writeStatus(w, ps.Status)
+	if ps.Error != nil && ps.Error.Precondition != (xml.Name{}) {
+		w.Start(ErrorEl)
+		writePrecondition(w, ps.Error)
+		w.End()
+	}
+	w.End()
+}
+
+// WriteMkcolResponse answers an extended MKCOL that failed because a
+// property could not be set: status with a DAV:mkcol-response body that
+// holds a DAV:propstat for the properties of the request (RFC 5689 sections
+// 3 and 5.2). The propstats are checked as WriteMultiStatus checks a
+// response's, before anything is written.
+func WriteMkcolResponse(w http.ResponseWriter, status int, propstats []Propstat) error {
+	if len(propstats) == 0 {
+		return errors.New("dav: mkcol-response without propstats")
+	}
+	if err := (Response{Propstats: propstats}).validate(); err != nil {
+		return err
+	}
+	var spaces []string
+	for _, ps := range propstats {
+		for _, p := range ps.Props {
+			if _, known := prefixes[p.Name.Space]; !known && !slices.Contains(spaces, p.Name.Space) {
+				spaces = append(spaces, p.Name.Space)
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(status)
+	xw := NewWriter(w)
+	xw.Raw(xmlDeclaration)
+	xw.start(MkColResponse, rootAttrs(), spaces)
+	for _, ps := range propstats {
+		writePropstat(xw, ps)
+	}
+	xw.End()
+	xw.unwind(0)
+	return xw.Flush()
+}
+
+// PropFailure is a property of a PROPPATCH, MKCALENDAR or extended MKCOL
+// body that cannot be set. Status is the status of its propstat as RFC
+// 4918 section 9.2.1 and RFC 4791 section 5.3.1.1 list them: 403 for a
+// property the server will not set, 409 for a value whose semantics do
+// not fit the property. Precondition, when set, is written as DAV:error in the propstat.
+type PropFailure struct {
+	Name         xml.Name
+	Status       int
+	Precondition xml.Name
+}
+
+// FailurePropstats returns the propstats of a request that changed nothing
+// because some of its properties cannot be set (RFC 4918 section 9.2.1): the
+// failures, grouped by status and precondition in the order they were found
+// and each named once, then 424 Failed Dependency for every other property
+// in the body, each named once.
+func FailurePropstats(props []PropUpdate, failed []PropFailure) []Propstat {
+	type group struct {
+		status int
+		pre    xml.Name
+	}
+	var stats []Propstat
+	index := map[group]int{}
+	bad := map[xml.Name]bool{}
+	for _, f := range failed {
+		if bad[f.Name] {
+			continue
+		}
+		bad[f.Name] = true
+		g := group{f.Status, f.Precondition}
+		i, ok := index[g]
+		if !ok {
+			ps := Propstat{Status: f.Status}
+			if f.Precondition != (xml.Name{}) {
+				ps.Error = &Error{Status: f.Status, Precondition: f.Precondition}
+			}
+			i = len(stats)
+			index[g] = i
+			stats = append(stats, ps)
+		}
+		stats[i].Props = append(stats[i].Props, EmptyProp(f.Name))
+	}
+	var dependent []Prop
+	for _, p := range props {
+		if !bad[p.Name] {
+			bad[p.Name] = true
+			dependent = append(dependent, EmptyProp(p.Name))
+		}
+	}
+	if len(dependent) > 0 {
+		stats = append(stats, Propstat{Status: http.StatusFailedDependency, Props: dependent})
+	}
+	return stats
+}
+
+// WriteCreationFailure answers a MKCALENDAR or extended MKCOL that created
+// nothing because properties in its body cannot be set. failed must not be
+// empty; props is the whole body, and each property in it that did not fail
+// is reported as 424 Failed Dependency.
+//
+// MKCALENDAR answers 207 Multi-Status (RFC 4791 section 5.3.1.1) with a
+// DAV:multistatus body, the body of a 207 (RFC 4918 section 13), holding one
+// response for href. Extended MKCOL answers 403 with a DAV:mkcol-response
+// (RFC 5689 section 3), the status of the failure example in section 3.5;
+// RFC 4918 section 9.3.1 gives 409 a different meaning for MKCOL.
+func WriteCreationFailure(w http.ResponseWriter, method, href string, props []PropUpdate, failed []PropFailure) error {
+	if len(failed) == 0 {
+		return errors.New("dav: creation failure without a failed property")
+	}
+	stats := FailurePropstats(props, failed)
+	if method == "MKCALENDAR" {
+		return WriteMultiStatus(w, slices.Values([]Response{{Href: href, Propstats: stats}}), "")
+	}
+	return WriteMkcolResponse(w, http.StatusForbidden, stats)
 }
 
 // maxReportedErrors is how many invalid responses WriteMultiStatus names in

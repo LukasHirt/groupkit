@@ -577,8 +577,8 @@ func TestPropfindCalendarEveryProperty(t *testing.T) {
 	for _, c := range r.must(t, 0, dav.SupportedCalendarComponentSet).Kids(dav.CalComp) {
 		comps = append(comps, c.Attr("name"))
 	}
-	// The calendar stores VEVENT and VTODO; only VEVENT is served.
-	if strings.Join(comps, ",") != "VEVENT" {
+	// The calendar stores VEVENT and VTODO; the engine serves both.
+	if strings.Join(comps, ",") != "VEVENT,VTODO" {
 		t.Errorf("components = %v", comps)
 	}
 	for _, n := range []xml.Name{dav.CurrentUserPrincipal, dav.Owner} {

@@ -51,7 +51,8 @@ type Props struct {
 	// Timezone is the VTIMEZONE text of a calendar's default time zone.
 	Timezone string
 	// Components lists the component types a calendar accepts, such as
-	// "VEVENT" and "VTODO". Empty means the engine's default.
+	// "VEVENT" and "VTODO". Names are matched case-insensitively, as
+	// iCalendar names are. Empty means the engine's default.
 	Components []string
 }
 

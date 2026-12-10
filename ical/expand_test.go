@@ -6,6 +6,7 @@ package ical
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -264,17 +265,6 @@ func TestExpandFloatingStaysFloating(t *testing.T) {
 	}
 }
 
-func TestExpandOtherComponentsUnchanged(t *testing.T) {
-	in := calOf(pragueTZ, "BEGIN:VTODO\r\nUID:t1\r\nDTSTART;"+prague+":20260310T090000\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\n")
-	out, err := Expand(in, nil, fiveDays)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(out) != string(in) {
-		t.Errorf("a task list changed:\n%s", out)
-	}
-}
-
 func TestExpandBadRecurrence(t *testing.T) {
 	in := calOf(vevent("DTSTART:20260310T090000Z", "RRULE:FREQ=SOMETIMES"))
 	if _, err := Expand(in, nil, fiveDays); !errors.Is(err, ErrRecurrence) {
@@ -289,6 +279,20 @@ func TestExpandTooLarge(t *testing.T) {
 	big := "DESCRIPTION:" + strings.Repeat("x", 100_000)
 	in := calOf(vevent("DTSTART:20260101T090000Z", "RRULE:FREQ=DAILY", big))
 	_, err := Expand(in, nil, Range{Start: at(2026, 1, 1, 0, 0), End: at(2027, 1, 1, 0, 0)})
+	if !errors.Is(err, ErrExpandTooLarge) {
+		t.Errorf("err = %v, want ErrExpandTooLarge", err)
+	}
+}
+
+// TestExpandTooManyLines checks that Expand does not write more lines than
+// Parse reads back: 10,000 instances of a short event with many properties
+// fit in 16 MiB but not in 100,000 lines.
+func TestExpandTooManyLines(t *testing.T) {
+	lines := []string{"DTSTART:20000101T090000Z", "RRULE:FREQ=DAILY"}
+	for i := range 10 {
+		lines = append(lines, fmt.Sprintf("X-P%d:%d", i, i))
+	}
+	_, err := Expand(calOf(vevent(lines...)), nil, Range{Start: at(2000, 1, 1, 0, 0), End: at(2040, 1, 1, 0, 0)})
 	if !errors.Is(err, ErrExpandTooLarge) {
 		t.Errorf("err = %v, want ErrExpandTooLarge", err)
 	}
@@ -412,19 +416,28 @@ func FuzzExpand(f *testing.F) {
 	f.Add("BEGIN:VCALENDAR\nRRULE:\nBEGIN:VEVENT\nRECURRENCE-ID:00000110\nEND:VEVENT\nEND:VCALENDAR")
 	f.Add(string(calOf(vevent("DTSTART:20260310T090000Z", "RRULE:FREQ=DAILY"),
 		vevent("RECURRENCE-ID;RANGE=THISANDFUTURE:20260312T090000Z", "DTSTART:20260312T110000Z"))))
+	f.Add(string(calOf(pragueTZ, vtodo("DTSTART;"+prague+":20260310T090000", "DUE;"+prague+":20260310T100000", "RRULE:FREQ=DAILY"),
+		vtodo("RECURRENCE-ID;RANGE=THISANDFUTURE;"+prague+":20260312T090000", "DUE;"+prague+":20260312T120000"))))
+	f.Add(string(calOf(vtodo("DUE:20260311T100000Z", "RRULE:FREQ=DAILY", "COMPLETED:20260312T000000Z"))))
+	f.Add(string(calOf(vtodo("CREATED:20260301T000000Z"), vtodo("RECURRENCE-ID:20260311T090000Z"))))
 	f.Fuzz(func(t *testing.T, data string) {
 		out, err := Expand([]byte(data), nil, fiveDays)
-		if err == nil && out != nil && !strings.Contains(data, "VTODO") && isRecurringData(data) {
+		if err == nil && out != nil && isRecurringData(data) {
 			checkExpanded(t, mustParse(t, out))
 		}
 		_, _ = LimitRecurrenceSet([]byte(data), nil, fiveDays)
 	})
 }
 
-// isRecurringData reports whether data parses and holds a recurring VEVENT.
+// isRecurringData reports whether data parses and holds a recurring VEVENT
+// or VTODO, and not both: Expand leaves the other kind as it is.
 func isRecurringData(data string) bool {
 	c, err := Parse([]byte(data))
-	return err == nil && len(c.Comps("VEVENT")) > 0 && isRecurring(c)
+	if err != nil || len(c.Comps("VEVENT")) > 0 && len(c.Comps("VTODO")) > 0 {
+		return false
+	}
+	comp, ok := expandedComponent(c)
+	return ok && isRecurring(c, comp)
 }
 
 // dailyUTC is a daily 09:00-10:00 UTC event from 10 March 2026.

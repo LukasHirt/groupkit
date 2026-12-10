@@ -30,18 +30,18 @@ The public API is covered by a compatibility promise, described under
   changing their display name, colour and description.
 - Events and contacts: create, read, replace and delete, with `ETag` and
   conditional requests.
+- Tasks (`VTODO`) in calendars created to hold them, including repeating
+  tasks.
 - Recurring events, overrides and time zones, including Windows zone names, in
   time-range queries.
 - Queries (`calendar-query`, `addressbook-query`), `calendar-multiget` and
-  `addressbook-multiget`, with time ranges on events and on alarms.
+  `addressbook-multiget`, with time ranges on events, tasks and alarms.
 - Incremental sync with `sync-collection`, and `getctag` for clients that poll.
 - A file-backed store that survives restarts and crashes, and an in-memory
   store for tests.
 
 ## What does not work
 
-- Tasks. Only events (`VEVENT`) are stored; a task (`VTODO`) is refused, and a
-  task list cannot be created.
 - Scheduling and invitations. Attendees are kept as data and nothing is sent.
 - Sharing and access control lists. A store can say how much a caller may do
   with a collection, and the server shows that as privileges and refuses
@@ -111,7 +111,8 @@ and `Authorize` are where your program checks credentials and maps the user
 in the URL to the owner of the data. [docs/server.md](docs/server.md)
 describes both, the URL layout, the limits and how to run the handlers
 behind a reverse proxy. Call `groupkit.EnsureDefaultCollections` when you
-create a user so that clients find a calendar and an address book.
+create a user so that clients find a calendar and an address book, and
+`groupkit.EnsureDefaultTaskList` if they should also find a task list.
 
 ## Try it
 
@@ -141,7 +142,7 @@ how to point desktop and phone clients at it and has more `curl` examples.
 
 | Package | Purpose |
 |---|---|
-| `groupkit` | `NewServer`, `Config` and `EnsureDefaultCollections`: the entry point that serves both protocols |
+| `groupkit` | `NewServer`, `Config`, `EnsureDefaultCollections` and `EnsureDefaultTaskList`: the entry point that serves both protocols |
 | `access` | The errors that `CurrentUser` and `Authorize` return to refuse a request |
 | `store` | The storage interface: collections, objects and a change journal |
 | `store/memory` | An in-memory store |
@@ -169,15 +170,16 @@ The packages under `internal/` are not importable.
 
 The go-webdav CardDAV and CalDAV clients have been run against the server by
 tests in this repository (`interop_test.go` and `interop_calendar_test.go`).
-They cover discovery, reading, writing, deleting and sync. The Python `caldav`
+They cover discovery, reading, writing, deleting and sync, for events and for
+tasks with subtasks and alarms in the list `EnsureDefaultTaskList` creates. The Python `caldav`
 client (version 3.7.0) runs against the example server in CI
 (`test/pyclient/accept.py`): principal discovery, calendar creation and
 deletion, saving, editing and deleting events, time-range search, recurrence
 expansion and sync-collection. Thunderbird 159 was run against the example server by
 the scripts in `test/thunderbird`, which drive Thunderbird's own account setup and sync
 code and check the server in both directions. Contacts and calendar events work,
-including recurrence, time zones, alarms and attendees. Tasks do not, because the server
-stores events only. That run needs the application, so it is not part of CI. Apple
+including recurrence, time zones, alarms and attendees. Tasks were not tried: the server
+stored events only at the time. That run needs the application, so it is not part of CI. Apple
 Contacts and Apple Calendar on macOS 26.6 were tried by hand against a server built on
 this package, behind HTTPS with a certificate the Mac trusts. Contacts can be created,
 renamed and deleted, and each change reaches Thunderbird. Calendar syncs, and creating and

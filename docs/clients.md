@@ -103,9 +103,10 @@ Verified with Thunderbird 159 (see `test/thunderbird`). For calendars, choose Ne
 enter the user name and the calendar address
 `https://dav.example.com/dav/calendars/demo/personal/`. For contacts, choose New
 CardDAV Address Book and enter the user name and the server address
-`https://dav.example.com/dav/`. The server stores events only, so there are no task
-lists to subscribe to, and Thunderbird refuses to create a task in these calendars: it
-reports that the server does not support the item type.
+`https://dav.example.com/dav/`. The default calendar takes events only, so Thunderbird
+refuses to create a task in it: it reports that the server does not support the item
+type. Task lists, whether made by other clients or by `EnsureDefaultTaskList`, have not
+been tried with Thunderbird.
 
 ### Apple Calendar and Apple Contacts
 
@@ -130,7 +131,7 @@ A group made in Apple Contacts is stored as a card with
 group support and shows such a card as a contact with a garbled name.
 
 The server does not implement scheduling, so invitations are not sent and Calendar
-shows attendees as plain data. Reminders (task lists) cannot be created.
+shows attendees as plain data. Reminders (task lists) have not been tried.
 
 ### DAVx5
 
@@ -138,8 +139,8 @@ The emulator check described above covers this setup, using the login-with-URL f
 that the link pre-fills. Add an account with "Login with URL and user name". Enter the
 base URL `https://dav.example.com/dav/`, the user name and the password. DAVx5
 then lists the address books and calendars it finds, and you choose which to
-sync. A calendar that was created with other component types besides events
-advertises events only.
+sync. A calendar that was created with events, tasks and journals advertises
+events and tasks only.
 
 ### Evolution
 
@@ -210,6 +211,11 @@ curl -i -u "$U" -X MKCALENDAR $B/dav/calendars/demo/work/ \
 HTTP/1.1 201 Created
 Location: /dav/calendars/demo/work/
 ```
+
+A `MKCALENDAR` that is refused because of a property in its body answers
+207 Multi-Status, as RFC 4791 section 5.3.1.1 requires, so a client has to
+read the body to learn that nothing was created; an extended `MKCOL` answers
+403 with a `mkcol-response`.
 
 ### Put an event
 
@@ -294,8 +300,9 @@ HTTP/1.1 405 Method Not Allowed
 Allow: OPTIONS, HEAD, GET, PUT, DELETE, PROPFIND
 ```
 
-A task is refused with 403 and `supported-calendar-component`. To move or
-copy an event, read it and put it at the new address.
+A task put into a calendar that takes events only is refused with 403 and
+`supported-calendar-component`. To move or copy an event, read it and put it at
+the new address.
 
 <!-- claim: TestUnknownMethodIs405WithAllow -->
 <!-- claim: TestPutAccepted -->

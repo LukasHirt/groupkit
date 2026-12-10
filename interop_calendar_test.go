@@ -19,6 +19,7 @@ import (
 	"github.com/emersion/go-webdav"
 	"github.com/emersion/go-webdav/caldav"
 
+	"github.com/LukasHirt/groupkit"
 	"github.com/LukasHirt/groupkit/store"
 )
 
@@ -472,5 +473,164 @@ func TestInteropCalendarSync(t *testing.T) {
 	}
 	if code, _ := calSync(t, ts, work, "urn:groupkit:sync:nope:1"); code != http.StatusForbidden {
 		t.Errorf("foreign token = %d, want 403", code)
+	}
+}
+
+// todo returns a task. parent, when set, makes it a subtask through
+// RELATED-TO (RFC 5545 section 3.8.4.5, RELTYPE PARENT by default). A
+// completed task has STATUS COMPLETED and a COMPLETED time (sections 3.8.1.11
+// and 3.8.2.1). alarm adds a display reminder 15 minutes before DUE (section
+// 3.6.6).
+func todo(uid, summary, parent string, completed, alarm bool) string {
+	s := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VTODO\r\nUID:" + uid +
+		"\r\nDTSTAMP:20260101T000000Z\r\nDUE:20260601T170000Z\r\nSUMMARY:" + summary + "\r\n"
+	if parent != "" {
+		s += "RELATED-TO:" + parent + "\r\n"
+	}
+	if completed {
+		s += "STATUS:COMPLETED\r\nCOMPLETED:20260530T120000Z\r\n"
+	} else {
+		s += "STATUS:NEEDS-ACTION\r\n"
+	}
+	if alarm {
+		s += "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:" + summary +
+			"\r\nTRIGGER;RELATED=END:-PT15M\r\nEND:VALARM\r\n"
+	}
+	return s + "END:VTODO\r\nEND:VCALENDAR\r\n"
+}
+
+// TestInteropDefaultTaskList gives alice the default task list, finds it with
+// the go-webdav client, stores a task with a subtask and an alarm, asks for
+// the incomplete tasks and syncs the list.
+func TestInteropDefaultTaskList(t *testing.T) {
+	ctx := ctxTimeout(t)
+	st := openFileStore(t, t.TempDir())
+	t.Cleanup(func() { _ = st.Close() })
+	if err := groupkit.EnsureDefaultCollections(ctx, st, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := groupkit.EnsureDefaultTaskList(ctx, st, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	ts := startCalendarServer(t, st)
+	c := calClient(t, ts.URL+"/dav/", "alice")
+
+	_, cals := discoverCalendars(t, ctx, c)
+	comps := map[string][]string{}
+	for _, cal := range cals {
+		comps[cal.Path] = cal.SupportedComponentSet
+	}
+	tasks := "/dav/calendars/alice/tasks/"
+	if !slices.Equal(comps[tasks], []string{"VTODO"}) || !slices.Equal(comps["/dav/calendars/alice/personal/"], []string{"VEVENT"}) {
+		t.Fatalf("component sets = %v", comps)
+	}
+	for _, cal := range cals {
+		if cal.Path == tasks && cal.Name != "Tasks" {
+			t.Errorf("task list name = %q", cal.Name)
+		}
+	}
+
+	code, first := calSync(t, ts, tasks, "")
+	if code != http.StatusMultiStatus || len(first.updated)+len(first.deleted) != 0 {
+		t.Fatalf("initial sync = %d %+v", code, first)
+	}
+
+	objs := map[string]string{
+		"parent.ics": todo("task-parent", "Move house", "", false, true),
+		"child.ics":  todo("task-child", "Pack books", "task-parent", false, false),
+		"done.ics":   todo("task-done", "Find a flat", "task-parent", true, false),
+	}
+	for name, data := range objs {
+		if _, err := c.PutCalendarObject(ctx, tasks+name, decodeCal(t, data), nil); err != nil {
+			t.Fatalf("PUT %s: %v", name, err)
+		}
+	}
+	if _, err := c.PutCalendarObject(ctx, "/dav/calendars/alice/personal/task.ics", decodeCal(t, objs["child.ics"]), nil); err == nil {
+		t.Error("a task in the events calendar was accepted")
+	}
+
+	got, err := c.GetCalendarObject(ctx, tasks+"parent.ics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vtodo *ical.Component
+	for _, ch := range got.Data.Children {
+		if ch.Name == ical.CompToDo {
+			vtodo = ch
+		}
+	}
+	if vtodo == nil || len(vtodo.Children) != 1 || vtodo.Children[0].Name != ical.CompAlarm {
+		t.Fatalf("stored parent = %+v", got.Data)
+	}
+	if tr := vtodo.Children[0].Props.Get(ical.PropTrigger); tr == nil || tr.Value != "-PT15M" || tr.Params.Get("RELATED") != "END" {
+		t.Errorf("alarm trigger = %+v", tr)
+	}
+	child, err := c.GetCalendarObject(ctx, tasks+"child.ics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childTodo *ical.Component
+	for _, ch := range child.Data.Children {
+		if ch.Name == ical.CompToDo {
+			childTodo = ch
+		}
+	}
+	if childTodo == nil {
+		t.Fatalf("stored subtask = %+v", child.Data)
+	}
+	if rel := childTodo.Props.Get(ical.PropRelatedTo); rel == nil || rel.Value != "task-parent" {
+		t.Errorf("subtask RELATED-TO = %+v", rel)
+	}
+
+	// The query for incomplete tasks from RFC 4791 section 7.8.9: no
+	// COMPLETED property and a STATUS other than CANCELLED. It is sent raw:
+	// go-webdav v0.8.1 drops is-not-defined from a prop-filter when it
+	// encodes a query, which turns it into "COMPLETED is defined".
+	body := `<?xml version="1.0" encoding="utf-8" ?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` +
+		`<D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VTODO">` +
+		`<C:prop-filter name="COMPLETED"><C:is-not-defined/></C:prop-filter>` +
+		`<C:prop-filter name="STATUS"><C:text-match negate-condition="yes">CANCELLED</C:text-match></C:prop-filter>` +
+		`</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>`
+	qcode, resp := rawDo(t, ts, "REPORT", tasks, "alice", http.Header{"Depth": {"1"}}, strings.NewReader(body))
+	if qcode != http.StatusMultiStatus {
+		t.Fatalf("calendar-query = %d %s", qcode, resp)
+	}
+	var ms struct {
+		Hrefs []string `xml:"response>href"`
+	}
+	if err := xml.Unmarshal([]byte(resp), &ms); err != nil {
+		t.Fatalf("calendar-query answer: %v\n%s", err, resp)
+	}
+	slices.Sort(ms.Hrefs)
+	if !slices.Equal(ms.Hrefs, []string{tasks + "child.ics", tasks + "parent.ics"}) {
+		t.Errorf("incomplete tasks = %v", ms.Hrefs)
+	}
+
+	// A comp-filter on VTODO alone, through the client, finds every task.
+	all, err := c.QueryCalendar(ctx, tasks, &caldav.CalendarQuery{
+		CompRequest: caldav.CalendarCompRequest{Name: "VCALENDAR", AllProps: true, AllComps: true},
+		CompFilter:  caldav.CompFilter{Name: "VCALENDAR", Comps: []caldav.CompFilter{{Name: "VTODO"}}},
+	})
+	if err != nil {
+		t.Fatalf("QueryCalendar: %v", err)
+	}
+	if got := calObjPaths(all); len(got) != 3 {
+		t.Errorf("all tasks = %v", got)
+	}
+
+	_, next := calSync(t, ts, tasks, first.token)
+	if !slices.Equal(next.updated, []string{tasks + "child.ics", tasks + "done.ics", tasks + "parent.ics"}) ||
+		len(next.deleted) != 0 || next.token == first.token {
+		t.Fatalf("sync after PUT = %+v", next)
+	}
+	if !strings.Contains(next.data[tasks+"parent.ics"], "BEGIN:VALARM") {
+		t.Errorf("synced parent = %q", next.data[tasks+"parent.ics"])
+	}
+	if err := c.RemoveAll(ctx, tasks+"done.ics", nil); err != nil {
+		t.Fatal(err)
+	}
+	_, last := calSync(t, ts, tasks, next.token)
+	if len(last.updated) != 0 || !slices.Equal(last.deleted, []string{tasks + "done.ics"}) {
+		t.Errorf("sync after DELETE = %+v", last)
 	}
 }
