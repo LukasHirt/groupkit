@@ -186,11 +186,54 @@ func checkRoundTrip(t *testing.T, data []byte) {
 	}
 }
 
+// TestEncodeKeepsGroups checks that a content line with a group comes back
+// with it, and that it is not taken for the property, or the BEGIN or END
+// marker, of the same name (RFC 5545, section 3.1).
+func TestEncodeKeepsGroups(t *testing.T) {
+	data := []byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:u\r\n" +
+		"X.END:VEVENT\r\nFOO.DTSTART;TZID=Europe/Prague:20260310T090000\r\nX.BEGIN:VTODO\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n")
+	cal, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := cal.Encode(); !bytes.Equal(out, data) {
+		t.Errorf("round trip changed the data:\n%s", out)
+	}
+	checkRoundTrip(t, data)
+	ev := cal.Comps("VEVENT")[0]
+	if p := ev.Prop("DTSTART"); p != nil {
+		t.Errorf("Prop(DTSTART) = %+v, want nil", *p)
+	}
+	if n := len(ev.PropAll("END")); n != 0 {
+		t.Errorf("PropAll(END) = %d properties", n)
+	}
+	if ev.Props[1].Group != "X" || ev.Props[2].Group != "FOO" {
+		t.Errorf("groups = %q, %q", ev.Props[1].Group, ev.Props[2].Group)
+	}
+	objs, err := Split(data)
+	if err != nil || len(objs) != 1 || !bytes.Contains(objs[0].Calendar.Encode(), []byte("FOO.DTSTART")) {
+		t.Errorf("Split lost the group: %v", err)
+	}
+}
+
+func TestGroupedRecurrenceIsIgnored(t *testing.T) {
+	cal := mustCal(t, vevent("DTSTART:20260310T090000Z", "FOO.RRULE:FREQ=DAILY", "BAR.DTSTART:20260101T000000Z"))
+	occs, err := cal.Occurrences(nil, nil, Range{Start: at(2026, 1, 1, 0, 0), End: at(2026, 12, 31, 0, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(occs) != 1 || !occs[0].Start.Equal(at(2026, 3, 10, 9, 0)) {
+		t.Errorf("occurrences%s", fmtOccs(occs))
+	}
+}
+
 func FuzzEncodeRoundTrip(f *testing.F) {
 	f.Add([]byte(nested))
 	f.Add([]byte(canonical))
 	f.Add([]byte("BEGIN:VCALENDAR\r\nX;A=\"a,b\",c;B=:" + strings.Repeat("é", 60) + "\r\nEND:VCALENDAR\r\n"))
 	f.Add([]byte("BEGIN:VCALENDAR\nX:\x80\x80\xff\nEND:VCALENDAR\n"))
+	f.Add([]byte("BEGIN:VCALENDAR\nA.END:VCALENDAR\nB.BEGIN:X\nEND:VCALENDAR\n"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		checkRoundTrip(t, data)
 	})

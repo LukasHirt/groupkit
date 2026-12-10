@@ -7,7 +7,9 @@ package ical
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -117,56 +119,268 @@ type Occurrence struct {
 // Each occurrence lasts as long as the master: DTEND minus DTSTART as
 // instants, else DURATION, else nothing, except that an all-day event
 // lasts at least one day when its DTEND is not after DTSTART or it has
-// neither, and all-day lengths are counted in days.
+// neither, and all-day lengths are counted in days. The weeks and days of
+// a DURATION are nominal: they are added on the wall clock of DTSTART's
+// zone, so P1D across a change of offset lasts 23 or 25 hours, and the
+// hours, minutes and seconds are added after them as exact time (RFC 5545,
+// sections 3.3.6 and 3.8.5.3).
 //
 // A component with RECURRENCE-ID overrides the occurrence at that instant
 // with its own DTSTART and length; one that matches no occurrence is
-// returned anyway. The RANGE parameter (THISANDFUTURE) is not supported and
-// is ignored. An override with STATUS:CANCELLED is still returned; callers
-// decide what to do with it.
+// returned anyway. An override with STATUS:CANCELLED is still returned;
+// callers decide what to do with it.
+//
+// An override whose RECURRENCE-ID has RANGE=THISANDFUTURE also reaches every
+// later instance, by RECURRENCE-ID, up to the next such override (RFC 5545,
+// sections 3.2.13 and 3.8.4.4): each is moved by the override's DTSTART less
+// its RECURRENCE-ID, taken nominally as calendar days and a time of day on
+// the wall clock of the RECURRENCE-ID's zone, lasts as long as the override
+// and is reported with Override set. Such an override that moves its own
+// instance by more than 100 years is an error. An instance that has an
+// override of its own keeps that one. Other RANGE values are read as the
+// single instance.
+//
+// To find the instances such an override moves into win, the master is
+// expanded over win widened by the override's shift. A large shift, up to
+// the 100 years allowed, widens it a lot, and the 10,000 occurrences
+// examined then count from the widened start: with a dense series, those
+// can run out before the instances that land in win are reached. A shift
+// of decades on a daily series is needed for that.
 //
 // Values are turned into instants by res, or by NewResolver(c) when res is
 // nil; floating times and dates use floating, UTC when nil. Occurrences
 // only reads c and res, so concurrent calls are safe.
 func (c *Calendar) Occurrences(res *Resolver, floating *time.Location, win Range) ([]Occurrence, error) {
-	if res == nil {
-		res = NewResolver(c)
+	insts, err := c.instances(res, floating, win)
+	if err != nil || len(insts) == 0 {
+		return nil, err
 	}
-	x := expansion{res: res, floating: floating}
-	var master *Component
-	var out []Occurrence
-	replaced := map[int64]bool{}
+	out := make([]Occurrence, len(insts))
+	for i, in := range insts {
+		out[i] = in.Occurrence
+	}
+	return out, nil
+}
+
+// instance is an occurrence together with the override it comes from, nil
+// for one of the master's.
+type instance struct {
+	Occurrence
+	// override is the component the instance is taken from. ranged is true
+	// when that is a THISANDFUTURE override reaching a later instance, whose
+	// times are moved as RFC 5545, section 3.8.4.4, says.
+	override *Component
+	ranged   bool
+}
+
+// rangeOverride is an override whose RECURRENCE-ID has RANGE=THISANDFUTURE
+// (RFC 5545, section 3.2.13): it stands for its instance "and all
+// subsequent recurrence instances".
+type rangeOverride struct {
+	comp *Component
+	rid  time.Time
+	// ridValue is the RECURRENCE-ID as written; the shift is measured in
+	// its zone.
+	ridValue Value
+	// days and exact are how far the override moves its instance: the
+	// difference of the calendar dates of RECURRENCE-ID and DTSTART on the
+	// wall clock of ridValue's zone, then the rest of the time of day.
+	days  int
+	exact time.Duration
+	// length is how long the override lasts, read as for the master, and
+	// startDate whether its DTSTART is a DATE.
+	length    length
+	startDate bool
+}
+
+// overrideSet is what the components of a recurring VEVENT say: the master,
+// the first override of each instance, and the THISANDFUTURE ones among
+// them sorted by RECURRENCE-ID.
+type overrideSet struct {
+	master    *Component
+	overrides []instance
+	replaced  map[int64]bool
+	ranges    []rangeOverride
+}
+
+// isThisAndFuture reports whether the RECURRENCE-ID of c has
+// RANGE=THISANDFUTURE. THISANDPRIOR, which RFC 5545 deprecates, and any
+// other value are read as the default, the single instance.
+func isThisAndFuture(c *Component) bool {
+	p := c.Prop("RECURRENCE-ID")
+	if p == nil {
+		return false
+	}
+	r := p.Params["RANGE"]
+	return len(r) > 0 && upperASCII(strings.TrimSpace(r[0])) == "THISANDFUTURE"
+}
+
+// readOverrides reads the VEVENTs of c into an overrideSet. A second
+// override of the same instance is ignored; past maxOccurrences overrides
+// the rest are.
+func (x expansion) readOverrides(c *Calendar) (overrideSet, error) {
+	set := overrideSet{replaced: map[int64]bool{}}
 	for _, ev := range c.Comps("VEVENT") {
 		if ev.Prop("RECURRENCE-ID") == nil {
-			if master == nil {
-				master = ev
+			if set.master == nil {
+				set.master = ev
 			}
 			continue
 		}
-		if len(replaced) == maxOccurrences {
+		if len(set.replaced) == maxOccurrences {
 			continue
 		}
 		o, err := x.override(ev)
 		if err != nil {
-			return nil, err
+			return overrideSet{}, err
 		}
-		// A second override of the same instance is ignored.
-		if key := o.RecurrenceID.Unix(); !replaced[key] {
-			replaced[key] = true
-			out = append(out, o)
+		if key := o.RecurrenceID.Unix(); !set.replaced[key] {
+			set.replaced[key] = true
+			set.overrides = append(set.overrides, instance{Occurrence: o, override: ev})
+			if isThisAndFuture(ev) {
+				r, err := x.rangeOverride(ev, o)
+				if err != nil {
+					return overrideSet{}, err
+				}
+				set.ranges = append(set.ranges, r)
+			}
 		}
 	}
+	slices.SortStableFunc(set.ranges, func(a, b rangeOverride) int { return a.rid.Compare(b.rid) })
+	return set, nil
+}
 
-	var occs []Occurrence
-	if master != nil {
-		var err error
-		if occs, err = x.master(master, win, replaced); err != nil {
-			return nil, err
+// rangeOverride reads a THISANDFUTURE override whose occurrence is o.
+//
+// RFC 5545, section 3.8.4.4, moves later instances "by the same time
+// difference". The difference is nominal, as recurrence in section 3.3.10
+// runs on local time and durations of days in section 3.3.6 are nominal:
+// whole calendar days on the wall clock of the RECURRENCE-ID's zone, then
+// the rest of the time of day. A daily 10:00 series moved by three days
+// stays at 10:00 across a change of offset. An override that moves its
+// instance by more than the 100 years a series is expanded over is
+// refused.
+func (x expansion) rangeOverride(ev *Component, o Occurrence) (rangeOverride, error) {
+	if o.Start.After(o.RecurrenceID.AddDate(maxWindowYears, 0, 0)) ||
+		o.Start.Before(o.RecurrenceID.AddDate(-maxWindowYears, 0, 0)) {
+		return rangeOverride{}, recurErr("THISANDFUTURE override moves more than %d years", maxWindowYears)
+	}
+	// x.override has read both values already.
+	p := ev.Prop("RECURRENCE-ID")
+	rid, _ := ParseDateTime(p.Value, p.Params)
+	start := rid
+	if dt := ev.Prop("DTSTART"); dt != nil {
+		start, _ = ParseDateTime(dt.Value, dt.Params)
+	}
+	l, err := x.length(ev, start)
+	if err != nil {
+		return rangeOverride{}, err
+	}
+	from, to := rid.Wall, x.wallIn(rid, o.Start)
+	days := int(civilDay(to) - civilDay(from))
+	return rangeOverride{comp: ev, rid: o.RecurrenceID, ridValue: rid, days: days,
+		exact: to.Sub(from.AddDate(0, 0, days)), length: l, startDate: start.Date}, nil
+}
+
+// civilDay numbers the calendar day of a wall time labelled UTC.
+func civilDay(w time.Time) int64 {
+	return time.Date(w.Year(), w.Month(), w.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400
+}
+
+// wallIn returns the wall time of instant t in the zone v is written in:
+// UTC, its TZID, or the floating location for a DATE or a floating time.
+func (x expansion) wallIn(v Value, t time.Time) time.Time {
+	if v.UTC {
+		return t.UTC()
+	}
+	return x.res.WallOf(t, v.TZID, x.floating)
+}
+
+// moved returns the times of the instance with recurrence instant rid when
+// the THISANDFUTURE override g reaches it: rid's wall time moved by g's
+// days and time, and g's length from there.
+func (x expansion) moved(g *rangeOverride, rid time.Time) (start, end time.Time) {
+	v := g.ridValue
+	v.Wall = x.wallIn(v, rid).AddDate(0, 0, g.days).Add(g.exact)
+	start = x.instant(v)
+	v.Date = g.startDate
+	return start, x.end(g.length, v, start)
+}
+
+// governing returns the THISANDFUTURE override that reaches the instance
+// with the given RECURRENCE-ID, or nil. "Subsequent instances are
+// determined by their "RECURRENCE-ID" value and not their current
+// scheduled start time" (RFC 5545, section 3.8.4.4). Of several, the one
+// with the latest RECURRENCE-ID before the instance wins: it redefines the
+// rest of the series from its own instance on.
+func (s overrideSet) governing(rid time.Time) *rangeOverride {
+	i := sort.Search(len(s.ranges), func(i int) bool { return !s.ranges[i].rid.Before(rid) })
+	if i == 0 {
+		return nil
+	}
+	return &s.ranges[i-1]
+}
+
+// widen returns the window over which the master must be expanded so that
+// every instance a THISANDFUTURE override moves into win is found. The
+// nominal shifts and lengths are bounded by their exact sizes give or take
+// a day of offset changes (wallMargin); sums saturate. A large shift
+// widens the window by as much, and the cap on occurrences then counts
+// from its widened start (see Occurrences).
+func (s overrideSet) widen(win Range) Range {
+	var before, after time.Duration
+	for _, r := range s.ranges {
+		shift := satAdd(time.Duration(r.days)*24*time.Hour, r.exact)
+		length := satAdd(satMul(time.Duration(r.length.days), 24*time.Hour), r.length.exact)
+		before = max(before, satAdd(satAdd(shift, length), wallMargin))
+		after = max(after, satAdd(-shift, wallMargin))
+	}
+	if !win.Start.IsZero() {
+		if win.Start = win.Start.Add(-before); win.Start.IsZero() {
+			win.Start = win.Start.Add(-time.Nanosecond)
 		}
 	}
-	out = slices.DeleteFunc(out, func(o Occurrence) bool { return !overlaps(o, win.Start, win.End) })
-	out = append(out, occs...)
-	slices.SortStableFunc(out, func(a, b Occurrence) int { return a.Start.Compare(b.Start) })
+	if !win.End.IsZero() {
+		win.End = win.End.Add(after)
+	}
+	return win
+}
+
+// instances does the work of Occurrences and also says which override each
+// occurrence comes from, for Expand.
+func (c *Calendar) instances(res *Resolver, floating *time.Location, win Range) ([]instance, error) {
+	if res == nil {
+		res = NewResolver(c)
+	}
+	x := expansion{res: res, floating: floating}
+	set, err := x.readOverrides(c)
+	if err != nil {
+		return nil, err
+	}
+	out := set.overrides
+	if set.master != nil {
+		occs, err := x.master(set.master, set.widen(win), set.replaced)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range occs {
+			in := instance{Occurrence: o}
+			// RFC 5545, section 3.8.4.4: "When the given recurrence
+			// instance is rescheduled, all subsequent instances are also
+			// rescheduled by the same time difference" and "if the
+			// duration of the given recurrence instance is modified, then
+			// all subsequence instances are also modified to have this
+			// same duration." See rangeOverride for how the difference
+			// is measured.
+			if g := set.governing(o.RecurrenceID); g != nil && !o.RecurrenceID.IsZero() {
+				in.Start, in.End = x.moved(g, o.RecurrenceID)
+				in.Override, in.override, in.ranged = true, g.comp, true
+			}
+			out = append(out, in)
+		}
+	}
+	out = slices.DeleteFunc(out, func(in instance) bool { return !overlaps(in.Occurrence, win.Start, win.End) })
+	slices.SortStableFunc(out, func(a, b instance) int { return a.Start.Compare(b.Start) })
 	return out, nil
 }
 
@@ -227,6 +441,12 @@ func (c *Calendar) occursIn(res *Resolver, floating *time.Location, win Range) (
 		} else if master == nil {
 			master = ev
 		}
+	}
+	// A THISANDFUTURE override moves later instances, so the first-hit walk
+	// below, which tests instances at their original times, does not apply.
+	if slices.ContainsFunc(overrides, isThisAndFuture) {
+		insts, err := c.instances(res, floating, win)
+		return len(insts) > 0, err
 	}
 	// A master that cannot be read makes the whole recurrence unexpandable,
 	// whatever its overrides say, so it is read before they are tried.
@@ -290,12 +510,15 @@ func (x expansion) length(c *Component, start Value) (length, error) {
 		if err != nil {
 			return length{}, recurErr("DURATION: %w", err)
 		}
-		d = max(0, d)
-		if start.Date {
-			const day = 24 * time.Hour
-			return length{days: int(d / day), exact: d % day}, nil
+		if d <= 0 {
+			return length{}, nil
 		}
-		return length{exact: d}, nil
+		// RFC 5545, section 3.3.6: weeks and days are nominal, "The
+		// duration of a week or a day depends on its position in the
+		// calendar", while hours, minutes and seconds are exact, and "the
+		// number of days MUST be added first".
+		days := nominalDays(p.Value)
+		return length{days: days, exact: d - time.Duration(days)*24*time.Hour}, nil
 	}
 	if start.Date {
 		return length{days: 1}, nil
@@ -304,14 +527,36 @@ func (x expansion) length(c *Component, start Value) (length, error) {
 }
 
 // end returns the end of an occurrence that starts at v, whose instant is
-// start. The days of an all-day occurrence are counted on the calendar of
-// the floating location.
+// start. Its days are added to the wall time of v, in v's zone or the
+// floating location, and the exact rest to the instant that gives, so a day
+// across a change of offset is 23 or 25 hours (RFC 5545, sections 3.3.6
+// and 3.8.5.3).
 func (x expansion) end(l length, v Value, start time.Time) time.Time {
-	if v.Date {
-		v.Wall = v.Wall.AddDate(0, 0, l.days)
-		return x.instant(v).Add(l.exact)
+	if l.days == 0 {
+		return start.Add(l.exact)
 	}
-	return start.AddDate(0, 0, l.days).Add(l.exact)
+	v.Wall = v.Wall.AddDate(0, 0, l.days)
+	return x.instant(v).Add(l.exact)
+}
+
+// nominalDays returns the weeks and days of a DURATION that ParseDuration
+// accepts, as days. A negative duration has none.
+func nominalDays(raw string) int {
+	if strings.HasPrefix(raw, "-") {
+		return 0
+	}
+	days, n := 0, 0
+	for i := 0; i < len(raw) && raw[i] != 'T'; i++ {
+		switch c := raw[i]; {
+		case c >= '0' && c <= '9':
+			n = n*10 + int(c-'0')
+		case c == 'W':
+			days, n = days+7*n, 0
+		case c == 'D':
+			days, n = days+n, 0
+		}
+	}
+	return days
 }
 
 func (x expansion) override(c *Component) (Occurrence, error) {
@@ -805,4 +1050,24 @@ func advance(base, lo time.Time, period int64) (time.Time, bool) {
 		return base, false
 	}
 	return time.Unix(base.Unix()+k*period, 0).UTC(), true
+}
+
+// satAdd adds two durations, saturating instead of overflowing.
+func satAdd(a, b time.Duration) time.Duration {
+	c := a + b
+	switch {
+	case a > 0 && b > 0 && c < 0:
+		return math.MaxInt64
+	case a < 0 && b < 0 && c >= 0:
+		return math.MinInt64
+	}
+	return c
+}
+
+// satMul multiplies a non-negative duration by a positive one, saturating.
+func satMul(a, b time.Duration) time.Duration {
+	if a != 0 && b != 0 && a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
 }

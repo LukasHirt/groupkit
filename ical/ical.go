@@ -37,6 +37,11 @@ var (
 // Property is one content line of a component. Name and parameter names are
 // upper-case. Value is the text as it appears on the line, still escaped.
 type Property struct {
+	// Group is the group a content line puts before the name, as in
+	// X.DTSTART, in upper case, and empty for none. iCalendar has no groups
+	// (RFC 5545, section 3.1), so a grouped line is not the property of its
+	// name: Prop and PropAll skip it, and Encode writes it back as it was.
+	Group string
 	// Name is the property name in upper case.
 	Name string
 	// Params maps each upper-case parameter name to its values.
@@ -80,10 +85,11 @@ type Component struct {
 }
 
 // Prop returns the first property with the given name, matched
-// case-insensitively, or nil if there is none.
+// case-insensitively, or nil if there is none. A grouped content line such
+// as X.DTSTART is not the property of its name and is never returned.
 func (c *Component) Prop(name string) *Property {
 	for i := range c.Props {
-		if contentline.EqualFoldASCII(c.Props[i].Name, name) {
+		if c.Props[i].is(name) {
 			return &c.Props[i]
 		}
 	}
@@ -91,11 +97,11 @@ func (c *Component) Prop(name string) *Property {
 }
 
 // PropAll returns all properties with the given name, in the order they
-// appear.
+// appear. Grouped content lines are skipped, as in Prop.
 func (c *Component) PropAll(name string) []Property {
 	var out []Property
 	for _, p := range c.Props {
-		if contentline.EqualFoldASCII(p.Name, name) {
+		if p.is(name) {
 			out = append(out, p)
 		}
 	}
@@ -194,8 +200,15 @@ func upperASCII(s string) string {
 	return string(b)
 }
 
+// is reports whether p is the property name, matched case-insensitively.
+// A grouped line is not: RFC 5545, section 3.1, allows only "iana-token /
+// x-name" as a name, so X.DTSTART is some other, unknown line.
+func (p *Property) is(name string) bool {
+	return p.Group == "" && contentline.EqualFoldASCII(p.Name, name)
+}
+
 func property(l contentline.Line) Property {
-	p := Property{Name: l.Name, Value: l.Value}
+	p := Property{Group: l.Group, Name: l.Name, Value: l.Value}
 	if len(l.Params) > 0 {
 		p.Params = make(map[string][]string, len(l.Params))
 		for _, pa := range l.Params {

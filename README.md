@@ -33,7 +33,7 @@ The public API is covered by a compatibility promise, described under
 - Recurring events, overrides and time zones, including Windows zone names, in
   time-range queries.
 - Queries (`calendar-query`, `addressbook-query`), `calendar-multiget` and
-  `addressbook-multiget`.
+  `addressbook-multiget`, with time ranges on events and on alarms.
 - Incremental sync with `sync-collection`, and `getctag` for clients that poll.
 - A file-backed store that survives restarts and crashes, and an in-memory
   store for tests.

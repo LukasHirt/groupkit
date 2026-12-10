@@ -55,3 +55,36 @@ func ExampleCalendar_Matches() {
 	// November 9: true
 	// November 10: false
 }
+
+// Expand a weekly event into the instances of two weeks, as a CalDAV
+// calendar-data element with C:expand asks for.
+func ExampleExpand() {
+	data := []byte("BEGIN:VCALENDAR\r\n" +
+		"VERSION:2.0\r\n" +
+		"PRODID:-//example//EN\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:standup@example.com\r\n" +
+		"DTSTAMP:20261001T000000Z\r\n" +
+		"DTSTART:20261102T090000Z\r\n" +
+		"DTEND:20261102T091500Z\r\n" +
+		"RRULE:FREQ=WEEKLY\r\n" +
+		"END:VEVENT\r\n" +
+		"END:VCALENDAR\r\n")
+	start := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+	out, err := ical.Expand(data, nil, ical.Range{Start: start, End: start.AddDate(0, 0, 14)})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	cal, err := ical.Parse(out)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for _, ev := range cal.Comps("VEVENT") {
+		fmt.Println(ev.Prop("RECURRENCE-ID").Value, ev.Prop("RRULE") == nil)
+	}
+	// Output:
+	// 20261102T090000Z true
+	// 20261109T090000Z true
+}

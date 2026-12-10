@@ -337,9 +337,39 @@ implemented, and their properties are reported as absent. A store can still
 hand a collection to a caller with less than full access; see Access levels
 above. Stored objects are
 served byte for byte; the server does not convert between vCard versions or
-between iCalendar dialects, and ignores requests for part of an object
-(`expand`, `limit-recurrence-set` and property subsets). It returns the whole
-object.
+between iCalendar dialects, and ignores requests for property subsets
+(`comp`, `prop`) and `limit-freebusy-set`. It returns the whole object.
+
+<!-- claim: TestReportExpandReturnsInstances -->
+<!-- claim: TestReportLimitRecurrenceSet -->
+<!-- claim: TestReportExpandBadRange -->
+In a `calendar-query` or `calendar-multiget`, `calendar-data` may hold an
+`expand` or a `limit-recurrence-set` element (RFC 4791, sections 9.6.5 and
+9.6.6). `expand` returns each instance of a recurring event in its range as
+its own `VEVENT` with a `RECURRENCE-ID` and no `RRULE`, `RDATE` or `EXDATE`,
+with times in UTC and no `VTIMEZONE`. A single event comes back only when
+it overlaps the range. `limit-recurrence-set` returns the
+master and only the overrides that affect its range. Both follow
+`ical.Expand` and `ical.LimitRecurrenceSet`; see [ical.md](ical.md). An
+element without `start` and `end` as UTC date-times, one whose `end` is not
+after its `start`, or both elements at once get 400. An event whose
+recurrence cannot be expanded gets a 500 status for its `calendar-data`
+property only.
+<!-- claim: TestExpandTooLarge -->
+So does one whose expanded form would be over 16 MiB (`ical.ErrExpandTooLarge`).
+That cap is fixed and does not follow `MaxObjectSize`: with a limit near or
+above 16 MiB, a stored object can be too large to expand.
+`sync-collection` ignores these elements and returns the stored object.
+
+<!-- claim: TestCalendarQueryAlarmTimeRange -->
+A `time-range` inside a `VALARM` `comp-filter` matches alarms that trigger
+in the range (RFC 4791, section 9.9), at their trigger times for every
+instance of the event and every repetition. The handler matches with
+`ical.Calendar.MatchFilter`; see [ical.md](ical.md).
+<!-- claim: TestCalendarQueryAlarmTooLarge -->
+An object whose alarms take more work than `MatchFilter` allows is left out
+and the answer ends with a 507 `number-of-matches-within-limits` response for
+the collection, as when a query reaches its object limit.
 
 ## Sync tokens and change tags
 

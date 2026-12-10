@@ -7,6 +7,7 @@ package ical
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -127,9 +128,11 @@ type PropFilter struct {
 // property of the whole object, so with several VEVENTs (a master and its
 // overrides) the Props of the filter may be satisfied by a different VEVENT
 // than the occurrence in the range. A TimeRange with both sides open
-// matches every VEVENT. On any other component, VTODO and VALARM included,
-// a TimeRange matches nothing. A filter holds at most 16 comp-filter time
-// ranges, since each distinct one expands the object's recurrences.
+// matches every VEVENT. With Calendar.Matches, a TimeRange on any other
+// component, VTODO and VALARM included, matches nothing; Calendar.MatchFilter
+// also tests one on a VALARM against the alarm's trigger times. A filter
+// holds at most 16 comp-filter time ranges, since each distinct one expands
+// the object's recurrences.
 type CompFilter struct {
 	// Name is the component name, such as VCALENDAR or VEVENT.
 	Name string
@@ -277,7 +280,8 @@ func (tm *TextMatch) validate() error {
 // Each value is folded once per collation for text matches, and one call
 // folds at most 64 MiB; past that, no text match holds, negated or not.
 // Matches only reads c, so concurrent calls on one Calendar are safe. A nil
-// Calendar matches nothing.
+// Calendar matches nothing. A time range on a VALARM matches nothing here;
+// MatchFilter tests it against the alarm's trigger times.
 func (c *Calendar) Matches(f *CompFilter, floating *time.Location) (bool, error) {
 	if err := f.Validate(); err != nil {
 		return false, err
@@ -286,16 +290,26 @@ func (c *Calendar) Matches(f *CompFilter, floating *time.Location) (bool, error)
 		return false, nil
 	}
 	m := &matcher{cal: c, res: NewResolver(c), floating: floating}
-	return m.component(&c.Component, f, false), nil
+	return m.component(&c.Component, nil, f), nil
 }
 
-// matcher holds the state of one Matches call.
+// matcher holds the state of one Matches or MatchFilter call.
 type matcher struct {
 	cal      *Calendar
 	res      *Resolver
 	floating *time.Location
+	// alarms is set by MatchFilter: a VALARM time range is tested against
+	// the alarm's trigger times instead of matching nothing.
+	alarms bool
 	// events caches whether the calendar's VEVENTs occur in a range.
 	events map[TimeRange]bool
+	// alarmPlans caches, by time range, the VEVENT instances relative
+	// alarms trigger from. fires counts the work spent on trigger times,
+	// against maxAlarmFires, and exhausted is set once it is spent.
+	alarmPlans  map[TimeRange]*alarmPlan
+	alarmEvents *alarmEvents
+	fires       int
+	exhausted   bool
 	// collations caches collation.Get by name.
 	collations map[string]collation.Collation
 	// folded caches property values unescaped and folded, and patterns
@@ -321,34 +335,48 @@ var maxFoldBytes = 64 << 20
 // that check how much work a query does.
 var textFolds atomic.Int64
 
-// component reports whether comp satisfies the conditions of f other than
-// its name. topLevel is true for a direct child of the calendar.
-func (m *matcher) component(comp *Component, f *CompFilter, topLevel bool) bool {
+// component reports whether comp, a child of parent (nil for the
+// calendar itself), satisfies the conditions of f other than its name.
+func (m *matcher) component(comp, parent *Component, f *CompFilter) bool {
 	for i := range f.Props {
 		if !m.prop(comp, &f.Props[i]) {
 			return false
 		}
 	}
 	for i := range f.Comps {
-		if !m.child(comp, &f.Comps[i], comp == &m.cal.Component) {
+		if !m.child(comp, &f.Comps[i]) {
 			return false
 		}
 	}
-	if f.TimeRange != nil {
-		return topLevel && contentline.EqualFoldASCII(comp.Name, "VEVENT") && m.eventsIn(*f.TimeRange)
+	if f.TimeRange == nil {
+		return true
 	}
-	return true
+	switch {
+	case parent == &m.cal.Component && contentline.EqualFoldASCII(comp.Name, "VEVENT"):
+		return m.eventsIn(*f.TimeRange)
+	case m.alarms && contentline.EqualFoldASCII(comp.Name, "VALARM") && parent != nil &&
+		// RFC 5545, section 3.6.6: "The "VALARM" calendar component MUST
+		// only appear within either a "VEVENT" or "VTODO" calendar
+		// component."
+		(contentline.EqualFoldASCII(parent.Name, "VEVENT") || contentline.EqualFoldASCII(parent.Name, "VTODO")):
+		return m.alarmIn(comp, parent, *f.TimeRange)
+	}
+	return false
 }
 
 // child reports whether some child of parent named f.Name satisfies f, or,
 // with IsNotDefined, whether there is no such child.
-func (m *matcher) child(parent *Component, f *CompFilter, topLevel bool) bool {
+func (m *matcher) child(parent *Component, f *CompFilter) bool {
 	kids := parent.Comps(f.Name)
 	if f.IsNotDefined {
 		return len(kids) == 0
 	}
+	if m.alarms && f.TimeRange != nil && len(kids) > 1 && contentline.EqualFoldASCII(f.Name, "VALARM") {
+		kids = slices.Clone(kids)
+		slices.SortStableFunc(kids, func(a, b *Component) int { return alarmCost(a) - alarmCost(b) })
+	}
 	for _, k := range kids {
-		if m.component(k, f, topLevel) {
+		if m.component(k, parent, f) {
 			return true
 		}
 	}
@@ -380,7 +408,7 @@ func (m *matcher) prop(comp *Component, f *PropFilter) bool {
 	found := false
 	for i := range comp.Props {
 		p := &comp.Props[i]
-		if !contentline.EqualFoldASCII(p.Name, f.Name) {
+		if !p.is(f.Name) {
 			continue
 		}
 		found = true
