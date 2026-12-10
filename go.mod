@@ -10,5 +10,5 @@ require (
 
 require (
 	github.com/emersion/go-ical v0.0.0-20250609112844-439c63cef608
-	github.com/emersion/go-webdav v0.8.0
+	github.com/emersion/go-webdav v0.8.1
 )
