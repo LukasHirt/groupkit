@@ -4,7 +4,7 @@
 
 # Test tooling only: the Python clients used by test/pyclient/accept.py.
 # Regenerate with pip-compile --generate-hashes from the pins below:
-#   caldav==3.7.0, vobject==0.9.9, requests==2.34.2, typing-extensions
+#   caldav==3.7.0, vobject==0.9.11, requests==2.34.2, typing-extensions
 # typing-extensions is listed because Python before 3.13 needs it.
 caldav==3.7.0 \
     --hash=sha256:41d052f535e3f3e733b84cc455b2f62145aa70097eb7e345697fbe451b5e3db7 \
@@ -773,7 +773,7 @@ urllib3-future==2.25.909 \
     --hash=sha256:808319164a1b61bdbc4f5ed98b92c2f50e2f3b4866c1f1aeede5d530f3aa1b43 \
     --hash=sha256:8b3b6745513e087a1d20e4faecacd0db9864d48b56a91ffe0b2f68a4668eae32
     # via niquests
-vobject==0.9.9 \
+vobject==0.9.11 \
     --hash=sha256:0fbdb982065cf4d1843a5d5950c88510041c6de026bda49c3502721de1c6ac3d \
     --hash=sha256:ac44e5d7e2079d84c1d52c50a615b9bec4b1ba958608c4c7fe40cbf33247b38e
 wassima==2.1.5 \
