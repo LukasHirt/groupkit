@@ -267,6 +267,56 @@ A recurrence that cannot be expanded is an `ErrRecurrence` from
 `Occurrences`. In `Matches` it has no occurrences and makes no time range
 match.
 
+### Tasks
+
+<!-- claim: TestTodoRecurrenceFromDtstart -->
+`OccurrencesOf(res, floating, win, component)` takes `"VEVENT"` or
+`"VTODO"`. For VEVENT it returns what `Occurrences` returns. A VTODO is
+expanded the same way, with the same limits, overrides and THISANDFUTURE
+ranges, and these differences:
+
+- The rule is anchored on DTSTART, which RFC 5545, section 3.8.2.4,
+  requires "in all types of recurring calendar components that specify the
+  "RRULE" property". Each occurrence starts at DTSTART and ends at DUE, or
+  at DTSTART plus DURATION, or at DTSTART when there is neither. A DURATION
+  that is zero or negative counts as zero. An instance keeps the
+  master's distance from DTSTART to DUE. A DATE DTSTART is midnight in the
+  floating location, and a task without DUE or DURATION does not last the
+  day as an all-day event does.
+<!-- claim: TestTodoRruleWithoutDtstartMatchesDueOnce -->
+- A VTODO without DTSTART does not recur. Its RRULE, RDATEs and EXDATEs are
+  ignored and it is one occurrence at DUE. Overrides of it are still read:
+  each is an occurrence of its own, and one whose RECURRENCE-ID equals DUE
+  replaces the occurrence at DUE.
+- DUE together with DURATION is not allowed (RFC 5545, section 3.6.2); DUE
+  is read. DURATION without DTSTART is ignored.
+<!-- claim: TestOccurrencesOfUntimedTodo -->
+- A VTODO with neither DTSTART nor DUE has no time of its own. When it
+  overlaps the window it is one occurrence with zero times.
+
+<!-- claim: TestTodoTimeRange_StartDue -->
+An occurrence overlaps the window by the VTODO table of RFC 4791, section
+9.9, picked by which of DTSTART, DURATION, DUE, COMPLETED and CREATED the
+component has. `start` and `end` are the window's, and an open side always
+holds:
+
+| Has | Overlaps when |
+| --- | --- |
+| DTSTART, DURATION | `start <= DTSTART+DURATION` and (`end > DTSTART` or `end >= DTSTART+DURATION`) |
+| DTSTART, DUE | (`start < DUE` or `start <= DTSTART`) and (`end > DTSTART` or `end >= DUE`) |
+| DTSTART | `start <= DTSTART` and `end > DTSTART` |
+| DUE | `start < DUE` and `end >= DUE` |
+| COMPLETED, CREATED | (`start <= CREATED` or `start <= COMPLETED`) and (`end >= CREATED` or `end >= COMPLETED`) |
+| COMPLETED | `start <= COMPLETED` and `end >= COMPLETED` |
+| CREATED | `end > CREATED` |
+| none of them | always |
+
+<!-- claim: TestTodoDateOnlyDueInFarZones -->
+So a task due on a date, `DUE;VALUE=DATE:20261215`, is due at midnight at
+the start of 15 December in the floating location. A range for 14 December
+holds it and a range for 15 December does not. A task with DTSTART and DUE
+both as dates covers exactly the days from DTSTART up to DUE.
+
 ## Expanding for CalDAV
 
 <!-- claim: TestExpandDailyEvent -->
@@ -274,7 +324,9 @@ match.
 `Expand(data, res, win)` answers a CalDAV `expand` element (RFC 4791,
 section 9.6.5). Each occurrence of the recurring VEVENT that `Occurrences`
 finds in `win` becomes a VEVENT of its own, with the same limits and
-overlap rule. An occurrence from an override is a copy of the override.
+overlap rule. An object without a VEVENT has its VTODOs expanded the same
+way, with the occurrences and overlap rules of `OccurrencesOf`, and DUE is
+moved with DTSTART. An occurrence from an override is a copy of the override.
 Any other is a copy of the master with DTSTART, and DTEND if there is one,
 moved to the occurrence and a RECURRENCE-ID added. RRULE, RDATE, EXDATE and
 EXRULE are removed, and so is RANGE on RECURRENCE-ID. Every value with a
@@ -285,7 +337,9 @@ across a change of offset.
 <!-- claim: TestExpandAlarmsMatchStored -->
 A relative TRIGGER with weeks or days, in a VALARM whose time it refers to
 has a TZID, is rewritten the same way as its exact offset, such as `-PT23H`
-for `-P1D`, so the alarm fires when it did. The DURATION between the
+for `-P1D`, so the alarm fires when it did.
+<!-- claim: TestExpandTodoExactTriggers -->
+In a task, `RELATED=END` refers to DUE's zone and time. The DURATION between the
 repetitions of an alarm is kept: with days, its steps across a change of
 offset differ in length, which one DURATION cannot say. DATE values and
 floating times stay as they are, since they have no zone.
@@ -295,13 +349,16 @@ when it overlaps the window, with its zoned times in UTC and no
 RECURRENCE-ID. If nothing overlaps, the result is the VCALENDAR with no
 VEVENT. An object with one VEVENT that does not recur, overlaps the
 window and has no time zones comes back as the stored bytes; a second
-master is left out, as everywhere. Objects without a VEVENT are returned
-unchanged. An occurrence that a THISANDFUTURE override reaches is a copy
-of that override, moved to the occurrence.
+master is left out, as everywhere. Objects with neither VEVENT nor VTODO
+are returned unchanged. A VTODO without DTSTART keeps its DUE and loses its
+RRULE. An occurrence that a THISANDFUTURE override reaches is a copy
+of that override, moved to the occurrence: DTSTART, and DTEND or in a task
+DUE. An override without DTSTART gets one from its RECURRENCE-ID.
 <!-- claim: TestExpandTooLarge -->
-The result is at most 16 MiB, whatever the server's object size limit; a
-larger one is an `ErrExpandTooLarge`. A recurrence that cannot be expanded
-is an `ErrRecurrence`.
+The result is at most 16 MiB, whatever the server's object size limit, and
+at most 100,000 lines, so that `Parse` reads it back; a larger one is an
+`ErrExpandTooLarge`. A recurrence that cannot be expanded is an
+`ErrRecurrence`.
 
 <!-- claim: TestLimitRecurrenceSetMasterWithoutStart -->
 Older clients sometimes stored events without DTSTART. Such an event is
@@ -309,7 +366,8 @@ served as stored. When the master or single VEVENT has no DTSTART, it has no
 occurrences (`Occurrences` reports an `ErrRecurrence`, `Matches` matches no
 time range) and expands to no VEVENT. `LimitRecurrenceSet` keeps each of its
 overrides by the override's own times, or by its RECURRENCE-ID plus its own
-length when it has no DTSTART either.
+length when it has no DTSTART either. A VTODO without DTSTART is no such
+case: it has its occurrence at DUE, or by COMPLETED and CREATED.
 
 <!-- claim: TestLimitRecurrenceSetDropsOutsideOverrides -->
 `LimitRecurrenceSet(data, res, win)` answers `limit-recurrence-set`
@@ -328,8 +386,8 @@ Both read floating times and dates in UTC, and a nil `res` means
 `Calendar.Matches` evaluates a calendar-query filter (RFC 4791, section
 9.7). Only an invalid filter is an error; nothing in the calendar data is.
 `Calendar.MatchFilter(f, MatchOptions{Floating, Resolver})` gives the same
-answers, and also tests a time range on a VALARM (see Alarms below). The
-CalDAV handler uses `MatchFilter`.
+answers, and also tests a time range on a top-level VTODO (see Tasks above)
+and on a VALARM (see Alarms below). The CalDAV handler uses `MatchFilter`.
 
 A filter may nest comp-filters at most 16 deep, have at most 1,000 comp-,
 prop- and param-filters together, and at most 16 comp-filter time ranges.
@@ -339,8 +397,10 @@ object. It stops at the first occurrence that overlaps (see Recurrence).
 It tests the recurrence set of the whole object, overrides
 included, so with a master and overrides the filter's properties may be
 satisfied by a different VEVENT than the occurrence in the range. A range
-with both sides open matches every VEVENT. A time range on a VTODO or any
-nested component matches nothing, and so does one on a VALARM in `Matches`.
+with both sides open matches every VEVENT. In `MatchFilter` a time range on
+a top-level VTODO works the same way, by the table under Tasks. In
+`Matches` a time range on a VTODO or a VALARM matches nothing, and in both a
+time range on any other nested component matches nothing.
 
 A prop-filter time range works on DTSTART, DTEND, DUE, DTSTAMP, CREATED,
 LAST-MODIFIED, COMPLETED, RECURRENCE-ID and ACKNOWLEDGED. It tests the
@@ -357,22 +417,25 @@ follow RFC 5545, sections 3.6.6 and 3.8.6.3:
 - A TRIGGER with `VALUE=DATE-TIME` fires once at that time, even in a
   recurring event. A date-time without `VALUE` is read the same way. A DATE
   never fires.
-- A duration fires relative to the start of each instance of the event, or
-  to its end with `RELATED=END`. The end is DTEND, or DTSTART plus DURATION.
-  RFC 5545, section 3.8.6.3, requires one of them for `RELATED=END`. An
-  event with neither is read leniently with the effective end of RFC 4791,
-  section 9.9: DTSTART for a date-time, the next day for a DATE. An all-day
+- A duration fires relative to the start of each instance of the event or
+  task, or to its end with `RELATED=END`. The start is DTSTART. The end of
+  an event is DTEND, or DTSTART plus DURATION; of a task, DUE, or DTSTART
+  plus DURATION. RFC 5545, section 3.8.6.3, requires them. An event without
+  an end is read leniently with the effective end of RFC 4791, section 9.9:
+  DTSTART for a date-time, the next day for a DATE. A task without an end
+  ends at DTSTART. A task without DTSTART fires only `RELATED=END` alarms,
+  off its DUE, and a task with neither fires no relative alarm. An all-day
   event fires relative to midnight in the floating location.
 - Weeks and days in the duration are nominal (RFC 5545, section 3.3.6).
-  They are added on the wall clock of DTSTART's zone, or DTEND's for
-  `RELATED=END`, and hours, minutes and seconds come after them as exact
-  time. `TRIGGER:-P1D` on an event at 10:00 fires at 10:00 the day before,
+  They are added on the wall clock of DTSTART's zone, or for `RELATED=END`
+  DTEND's (DUE's in a task), and hours, minutes and seconds come after them
+  as exact time. `TRIGGER:-P1D` on an event at 10:00 fires at 10:00 the day before,
   even when the clocks changed in between.
 - With both REPEAT and DURATION the alarm fires REPEAT more times, one
   DURATION apart, with days counted the same way. Without one of them it
   fires once.
 
-The instances are those of `Occurrences`. An override replaces the alarms
+The instances are those of `OccurrencesOf`. An override replaces the alarms
 of its instance, and a THISANDFUTURE override passes its alarms to the
 later instances it reaches. A recurrence that cannot be expanded has no
 relative triggers.
@@ -383,8 +446,8 @@ The first repetition in the range is found by binary search, so a huge
 REPEAT costs little.
 
 <!-- claim: TestMatchFilterAlarmLookBack -->
-The instances for relative alarms are expanded per time range and per
-class of look-back: how far before the range an alarm's instances may
+The instances for relative alarms are expanded per time range, per
+component (VEVENT or VTODO) and per class of look-back: how far before the range an alarm's instances may
 start, which is its trigger offset plus the span of its repetitions.
 Alarms whose look-backs are within a factor of two share a class and one
 expansion, over the union of their ranges. Each expansion has the limits
@@ -393,8 +456,8 @@ range. So an alarm that looks back years, such as one with a long REPEAT,
 does not use up the instances that an alarm 15 minutes before the event
 needs.
 <!-- claim: TestMatchFilterAlarmCost -->
-One time range makes at most 16 expansions, however many alarms the object
-has; past 16 classes, the closest ones are merged.
+One time range makes at most 16 expansions per component, however many
+alarms the object has; past 16 classes, the closest ones are merged.
 
 <!-- claim: TestMatchFilterAlarmBudget -->
 Repetitions with exact steps are found by division, and with steps of whole
@@ -409,9 +472,9 @@ runs out before a match is found, `MatchFilter` returns an error wrapping
 
 <!-- claim: TestMatchFilterStrayAlarm -->
 Only a VALARM in a VEVENT or a VTODO matches a time range (RFC 5545,
-section 3.6.6). Relative triggers are read in a VEVENT at the top level of
-the object. Relative triggers in a VTODO are not supported yet and match
-nothing; a later release will add them.
+section 3.6.6). Relative triggers are read in a VEVENT or a VTODO at the
+top level of the object.
+<!-- claim: TestMatchFilterTodoAlarm -->
 
 Text matches compare a property value with its backslash escapes resolved,
 so `SUMMARY:Team\, meeting` contains `Team, meeting`. Parameter values are
@@ -425,5 +488,5 @@ match holds, negated or not.
 ## Concurrency
 
 A `Calendar` is not changed after `Parse`. A `Resolver` is safe for
-concurrent use, and so are `Matches`, `MatchFilter` and `Occurrences` on one
-Calendar.
+concurrent use, and so are `Matches`, `MatchFilter`, `Occurrences` and
+`OccurrencesOf` on one Calendar.

@@ -62,6 +62,9 @@ func refusedOnCreate(name xml.Name) bool {
 	return name.Space == dav.NSDAV || protectedOnCreate[name]
 }
 
+// errTooLong refuses a property value over the engine's length limit.
+var errTooLong = dav.BadRequest("property value is too long")
+
 // propText returns the text of a property element with surrounding whitespace
 // removed. An element with child elements has no text value, and the value
 // must be valid UTF-8 and at most limit bytes.
@@ -74,7 +77,7 @@ func propText(n *dav.Node, limit int) (string, *dav.Error) {
 	}
 	s := strings.TrimSpace(n.Text)
 	if len(s) > limit {
-		return "", dav.BadRequest("property value is too long")
+		return "", errTooLong
 	}
 	return s, nil
 }
@@ -221,41 +224,69 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, t target, owner
 		return
 	}
 
+	// Every property is checked, so that each one that cannot be set gets
+	// its own status (RFC 4791 section 5.3.1.1, RFC 4918 section 9.2.1).
 	var upd store.PropsUpdate
 	var components []string
+	var failed []dav.PropFailure
+	fail := func(name xml.Name, status int, pre xml.Name) {
+		failed = append(failed, dav.PropFailure{Name: name, Status: status, Precondition: pre})
+	}
 	hasType := false
 	for _, p := range cr.Props {
 		switch {
 		case p.Name == dav.ResourceType:
 			hasType = true
 		case p.Name == dav.SupportedCalendarComponentSet:
+			// MKCALENDAR and extended MKCOL may set the component set (RFC
+			// 4791 sections 5.2.3 and 5.3.1). A malformed set is a value
+			// that does not fit the property: 409. A set with nothing the
+			// engine serves would give a calendar that refuses every write,
+			// so the server will not set it: 403. A set with a served
+			// component is stored as sent; only the served part of it is
+			// advertised and accepted.
 			c, verr := componentSet(p.Node)
-			if verr != nil {
-				dav.WriteError(w, verr)
-				return
+			switch {
+			case verr != nil:
+				fail(p.Name, http.StatusConflict, xml.Name{})
+			case !servesAny(c):
+				fail(p.Name, http.StatusForbidden, xml.Name{})
+			default:
+				components = c
 			}
-			components = c
 		case settable(p.Name):
 			if verr := propValue(p.Name, p.Node, false, &upd); verr != nil {
-				dav.WriteError(w, verr)
-				return
+				// A value that does not fit is 409. A time zone that is not
+				// one VTIMEZONE in an iCalendar object breaks the
+				// CALDAV:valid-calendar-data precondition of MKCALENDAR
+				// (RFC 4791 section 5.3.1), named in its propstat; one over
+				// the length limit is only too long.
+				pre := xml.Name{}
+				if p.Name == dav.CalendarTimezone && verr != errTooLong {
+					pre = dav.ValidCalendarData
+				}
+				fail(p.Name, http.StatusConflict, pre)
 			}
 		case refusedOnCreate(p.Name):
-			dav.WriteError(w, dav.Forbidden(dav.CannotModifyProtectedProperty))
-			return
+			// RFC 4918 section 9.2.1: 403, and the server SHOULD name the
+			// cannot-modify-protected-property precondition.
+			fail(p.Name, http.StatusForbidden, dav.CannotModifyProtectedProperty)
 		}
 		// Other properties are skipped.
 	}
-	// A calendar that cannot hold events would be useless: every write to it
-	// is refused. A set with VEVENT among others is created; only VEVENT is
-	// advertised for it.
-	// An existing name stays a 405 whatever the body says.
-	if components != nil && !slices.Contains(components, "VEVENT") {
+	if hasType && !calendarType(cr.ResourceTypes) {
+		// RFC 5689 section 3.3, reported in the propstat as in section 3.5.
+		fail(dav.ResourceType, http.StatusForbidden, dav.ValidResourceType)
+	}
+	if len(failed) > 0 {
+		// An existing name stays a 405 whatever the body says.
 		if _, gerr := h.store.GetCollection(r.Context(), h.calendarRef(owner, t.calendar)); gerr == nil {
 			h.createFailed(w, r, t, store.ErrExists)
 			return
 		}
-		dav.WriteError(w, dav.Forbidden(dav.SupportedCalendarComponent))
+		if err := dav.WriteCreationFailure(w, r.Method, h.calendarHref(t.user, t.calendar), cr.Props, failed); err != nil {
+			h.log.Warn("cannot write "+r.Method+" response", "collection", t.calendar, "error", err)
+		}
 		return
 	}
 	if r.Method == "MKCOL" && !hasType {
@@ -267,18 +298,6 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, t target, owner
 		}
 		dav.WriteError(w, dav.Forbidden(dav.ValidResourceType))
 		return
-	}
-	if hasType {
-		ok := slices.Contains(cr.ResourceTypes, dav.Calendar)
-		for _, rt := range cr.ResourceTypes {
-			if rt != dav.Calendar && rt != dav.Collection {
-				ok = false
-			}
-		}
-		if !ok {
-			dav.WriteError(w, dav.Forbidden(dav.ValidResourceType))
-			return
-		}
 	}
 
 	props := store.Props{Components: components}
@@ -306,6 +325,18 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, t target, owner
 	w.WriteHeader(http.StatusCreated)
 }
 
+// calendarType reports whether a resourcetype names a calendar: C:calendar,
+// with or without DAV:collection, and nothing else.
+func calendarType(types []xml.Name) bool {
+	ok := slices.Contains(types, dav.Calendar)
+	for _, rt := range types {
+		if rt != dav.Calendar && rt != dav.Collection {
+			ok = false
+		}
+	}
+	return ok
+}
+
 // createFailed answers a failed creation. Allow is advertised only for an
 // existing name, where it says what the calendar does allow.
 func (h *Handler) createFailed(w http.ResponseWriter, r *http.Request, t target, err error) {
@@ -318,11 +349,11 @@ func (h *Handler) createFailed(w http.ResponseWriter, r *http.Request, t target,
 }
 
 // proppatch sets or removes the display name, description, colour, order and
-// time zone. Invalid values are answered 403, like the other refusals, on
-// purpose: clients do not tell the codes of a failed property apart. It is
-// atomic: if any property cannot be changed, none is, the offending
-// properties get 403 and the others 424. The component set cannot
-// be changed once the calendar exists.
+// time zone. It is atomic (RFC 4918 section 9.2): if any property cannot be
+// changed, none is. Each refused property gets its own status (see
+// patchValue) and the others 424. Removing a property the engine does not
+// store is a no-op answered 200 (RFC 4918 section 14.23). The component set
+// cannot be changed once the calendar exists.
 func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, owner string) {
 	body, err := dav.ReadBody(w, r, dav.MaxXMLBytes)
 	if err != nil {
@@ -340,27 +371,22 @@ func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, ow
 		return
 	}
 
-	// A property named twice is applied last-wins and answered once.
+	// The update is atomic (RFC 4918 section 9.2): if any property cannot be
+	// changed, none is. A property named twice is applied last-wins and
+	// answered once.
 	var upd store.PropsUpdate
-	var denied, dependent []dav.Prop
-	seenDenied := map[xml.Name]bool{}
-	seenOK := map[xml.Name]bool{}
+	var failed []dav.PropFailure
+	var changed []dav.Prop
+	seen := map[xml.Name]bool{}
 	for _, u := range updates {
-		var one store.PropsUpdate
-		bad := !settable(u.Name)
-		if !bad {
-			bad = propValue(u.Name, u.Node, u.Remove, &one) != nil
+		if !seen[u.Name] {
+			seen[u.Name] = true
+			changed = append(changed, dav.EmptyProp(u.Name))
 		}
+		one, f, bad := patchValue(u)
 		if bad {
-			if !seenDenied[u.Name] {
-				seenDenied[u.Name] = true
-				denied = append(denied, dav.EmptyProp(u.Name))
-			}
+			failed = append(failed, f)
 			continue
-		}
-		if !seenOK[u.Name] {
-			seenOK[u.Name] = true
-			dependent = append(dependent, dav.EmptyProp(u.Name))
 		}
 		switch u.Name {
 		case dav.DisplayName:
@@ -375,26 +401,57 @@ func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, ow
 			upd.Timezone = one.Timezone
 		}
 	}
-	// A property that was refused in any of its occurrences is not "dependent".
-	dependent = slices.DeleteFunc(dependent, func(p dav.Prop) bool { return seenDenied[p.Name] })
 
 	var stats []dav.Propstat
-	if len(denied) == 0 {
-		if _, err := h.store.UpdateCollection(r.Context(), ref, upd); err != nil {
-			h.fail(w, r, t, err)
-			return
+	if len(failed) == 0 {
+		// Removing only properties that do not exist changes nothing, and
+		// the change tag stays.
+		if upd != (store.PropsUpdate{}) {
+			if _, err := h.store.UpdateCollection(r.Context(), ref, upd); err != nil {
+				h.fail(w, r, t, err)
+				return
+			}
 		}
-		stats = []dav.Propstat{{Status: http.StatusOK, Props: dependent}}
+		stats = []dav.Propstat{{Status: http.StatusOK, Props: changed}}
 	} else {
-		stats = []dav.Propstat{{Status: http.StatusForbidden, Props: denied}}
-		if len(dependent) > 0 {
-			stats = append(stats, dav.Propstat{Status: http.StatusFailedDependency, Props: dependent})
-		}
+		stats = dav.FailurePropstats(updates, failed)
 	}
 	resp := dav.Response{Href: h.calendarHref(t.user, t.calendar), Propstats: stats}
 	if err := dav.WriteMultiStatus(w, slices.Values([]dav.Response{resp}), ""); err != nil {
 		h.log.Warn("cannot write PROPPATCH response", "collection", t.calendar, "error", err)
 	}
+}
+
+// patchValue returns the update a PROPPATCH instruction makes, or reports
+// that it cannot be applied and with which status (RFC 4918 section 9.2.1).
+// A protected property, as every DAV: property but the display name is here,
+// the computed CalDAV ones and supported-calendar-component-set (RFC 4791
+// section 5.2.3), is 403 with cannot-modify-protected-property. Removing any
+// other property the engine does not store succeeds without a change, as
+// removing a property that does not exist is not an error (RFC 4918 section
+// 14.23); setting one is 403. A value that does not fit is 409; a time zone
+// that is not one VTIMEZONE in an iCalendar object (RFC 4791 section 5.2.2)
+// also names CALDAV:valid-calendar-data, unless it is only over the length
+// limit.
+func patchValue(u dav.PropUpdate) (store.PropsUpdate, dav.PropFailure, bool) {
+	var one store.PropsUpdate
+	f := dav.PropFailure{Name: u.Name, Status: http.StatusForbidden}
+	switch {
+	case settable(u.Name):
+		verr := propValue(u.Name, u.Node, u.Remove, &one)
+		if verr == nil {
+			return one, f, false
+		}
+		f.Status = http.StatusConflict
+		if u.Name == dav.CalendarTimezone && verr != errTooLong {
+			f.Precondition = dav.ValidCalendarData
+		}
+	case refusedOnCreate(u.Name) || u.Name == dav.SupportedCalendarComponentSet:
+		f.Precondition = dav.CannotModifyProtectedProperty
+	case u.Remove:
+		return one, f, false
+	}
+	return one, f, true
 }
 
 // deleteCollection removes a calendar with its objects. Conditional headers

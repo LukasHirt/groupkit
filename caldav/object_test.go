@@ -905,3 +905,151 @@ func FuzzPutObject(f *testing.F) {
 		}
 	})
 }
+
+// newObjFixtureProps is newObjFixture with the calendar created from p.
+func newObjFixtureProps(t *testing.T, st store.Store, p store.Props) *objFixture {
+	t.Helper()
+	if _, err := st.CreateCollection(context.Background(), objRef, p); err != nil {
+		t.Fatal(err)
+	}
+	return emptyFixtureMax(t, st, 1<<20)
+}
+
+func todo(uid string) []byte {
+	return []byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nBEGIN:VTODO\r\nUID:" + uid +
+		"\r\nDTSTAMP:20260101T000000Z\r\nDUE:20260102T100000Z\r\nSUMMARY:" + uid + "\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n")
+}
+
+// A calendar whose stored set holds VTODO takes tasks (RFC 4791 section
+// 5.2.3), and keeps them byte for byte.
+func TestPutTodoIntoTaskList(t *testing.T) {
+	for name, set := range map[string][]string{
+		"VTODO":        {"VTODO"},
+		"VEVENT,VTODO": {"VEVENT", "VTODO"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachStore(t, func(t *testing.T, st store.Store) {
+				f := newObjFixtureProps(t, st, store.Props{Components: set})
+				wantStatus(t, f.do("PUT", "t.ics", todo("t1"), icsType), http.StatusCreated)
+				if got := f.stored(t, "t.ics").Data; !bytes.Equal(got, todo("t1")) {
+					t.Errorf("stored %q", got)
+				}
+			})
+		})
+	}
+}
+
+// An events-only calendar refuses a task with the precondition of RFC 4791
+// section 5.3.2.1.
+func TestPutTodoIntoEventCalendarRefused(t *testing.T) {
+	eachStore(t, func(t *testing.T, st store.Store) {
+		f := newObjFixtureProps(t, st, store.Props{Components: []string{"VEVENT"}})
+		wantPrecondition(t, f.do("PUT", "t.ics", todo("t1"), icsType), http.StatusForbidden, "supported-calendar-component")
+		f.wantAbsent(t, "t.ics")
+	})
+}
+
+// A calendar without a stored set advertises VEVENT, as before, and refuses
+// a task.
+func TestPutTodoIntoCalendarWithoutSetRefused(t *testing.T) {
+	eachStore(t, func(t *testing.T, st store.Store) {
+		f := newObjFixtureProps(t, st, store.Props{})
+		wantPrecondition(t, f.do("PUT", "t.ics", todo("t1"), icsType), http.StatusForbidden, "supported-calendar-component")
+		f.wantAbsent(t, "t.ics")
+		wantStatus(t, f.do("PUT", "e.ics", event("e1"), icsType), http.StatusCreated)
+	})
+}
+
+func TestPutEventIntoTaskListRefused(t *testing.T) {
+	eachStore(t, func(t *testing.T, st store.Store) {
+		f := newObjFixtureProps(t, st, store.Props{Components: []string{"VTODO"}})
+		wantPrecondition(t, f.do("PUT", "e.ics", event("e1"), icsType), http.StatusForbidden, "supported-calendar-component")
+		f.wantAbsent(t, "e.ics")
+	})
+}
+
+// A stored set that holds nothing the engine serves falls back to VEVENT,
+// as it did before tasks were served.
+func TestStoredJournalOnlySetFallsBackToEvents(t *testing.T) {
+	eachStore(t, func(t *testing.T, st store.Store) {
+		f := newObjFixtureProps(t, st, store.Props{Components: []string{"VJOURNAL"}})
+		wantStatus(t, f.do("PUT", "e.ics", event("e1"), icsType), http.StatusCreated)
+		wantPrecondition(t, f.do("PUT", "t.ics", todo("t1"), icsType), http.StatusForbidden, "supported-calendar-component")
+		journal := strings.ReplaceAll(string(todo("j1")), "VTODO", "VJOURNAL")
+		wantPrecondition(t, f.do("PUT", "j.ics", []byte(journal), icsType), http.StatusForbidden, "supported-calendar-component")
+		rec := f.doPath("PROPFIND", objBase, []byte(`<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">`+
+			`<D:prop><C:supported-calendar-component-set/></D:prop></D:propfind>`), hdrs{"Depth": "0"})
+		wantStatus(t, rec, http.StatusMultiStatus)
+		if body := rec.Body.String(); !strings.Contains(body, `name="VEVENT"`) || strings.Contains(body, "VJOURNAL") {
+			t.Errorf("advertised set: %s", body)
+		}
+	})
+}
+
+// Tasks go through every method the engine offers on objects: GET, HEAD,
+// PROPFIND, calendar-query, calendar-multiget, sync-collection and DELETE.
+// A time-range on VTODO follows RFC 4791 section 9.9: this task, with DUE
+// only, overlaps a range when start < DUE and end >= DUE.
+func TestTaskListServesEveryMethod(t *testing.T) {
+	eachStore(t, func(t *testing.T, st store.Store) {
+		f := newObjFixtureProps(t, st, store.Props{Components: []string{"VTODO"}})
+		rec := f.sync(etagSync(""))
+		wantStatus(t, rec, http.StatusMultiStatus)
+		start := parseSync(t, rec).token
+
+		wantStatus(t, f.do("PUT", "t.ics", todo("t1"), icsType), http.StatusCreated)
+		rec = f.do("GET", "t.ics", nil, nil)
+		wantStatus(t, rec, http.StatusOK)
+		if !bytes.Equal(rec.Body.Bytes(), todo("t1")) {
+			t.Errorf("GET = %q", rec.Body.String())
+		}
+		wantStatus(t, f.do("HEAD", "t.ics", nil, nil), http.StatusOK)
+
+		rec = f.doPath("PROPFIND", objBase, []byte(`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getcontenttype/></D:prop></D:propfind>`), hdrs{"Depth": "1"})
+		wantStatus(t, rec, http.StatusMultiStatus)
+		if !strings.Contains(rec.Body.String(), "t.ics") {
+			t.Errorf("PROPFIND does not list the task: %s", rec.Body.String())
+		}
+
+		query := func(inner string) []byte {
+			return []byte(`<?xml version="1.0"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">` +
+				`<D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR">` + inner +
+				`</C:comp-filter></C:filter></C:calendar-query>`)
+		}
+		for name, tt := range map[string]struct {
+			inner string
+			match bool
+		}{
+			"all":              {"", true},
+			"VTODO":            {`<C:comp-filter name="VTODO"/>`, true},
+			"VTODO STATUS":     {`<C:comp-filter name="VTODO"><C:prop-filter name="STATUS"><C:text-match>NEEDS-ACTION</C:text-match></C:prop-filter></C:comp-filter>`, true},
+			"VTODO COMPLETED":  {`<C:comp-filter name="VTODO"><C:prop-filter name="COMPLETED"><C:is-not-defined/></C:prop-filter></C:comp-filter>`, true},
+			"VEVENT":           {`<C:comp-filter name="VEVENT"/>`, false},
+			"VEVENT time":      {`<C:comp-filter name="VEVENT"><C:time-range start="20260101T000000Z" end="20270101T000000Z"/></C:comp-filter>`, false},
+			"VTODO time-range": {`<C:comp-filter name="VTODO"><C:time-range start="20260101T000000Z" end="20270101T000000Z"/></C:comp-filter>`, true},
+			"VTODO later":      {`<C:comp-filter name="VTODO"><C:time-range start="20260102T100000Z" end="20270101T000000Z"/></C:comp-filter>`, false},
+		} {
+			rec = f.doPath("REPORT", objBase, query(tt.inner), hdrs{"Depth": "1"})
+			wantStatus(t, rec, http.StatusMultiStatus)
+			if got := strings.Contains(rec.Body.String(), "t.ics"); got != tt.match {
+				t.Errorf("%s: matched = %v; %s", name, got, rec.Body.String())
+			}
+		}
+
+		rec = f.doPath("REPORT", objBase, []byte(`<?xml version="1.0"?><C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">`+
+			`<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>`+objBase+`t.ics</D:href></C:calendar-multiget>`), nil)
+		wantStatus(t, rec, http.StatusMultiStatus)
+		if !strings.Contains(rec.Body.String(), "BEGIN:VTODO") {
+			t.Errorf("multiget: %s", rec.Body.String())
+		}
+
+		rec = f.sync(etagSync(start))
+		wantStatus(t, rec, http.StatusMultiStatus)
+		if !strings.Contains(rec.Body.String(), "t.ics") {
+			t.Errorf("sync-collection does not report the task: %s", rec.Body.String())
+		}
+
+		wantStatus(t, f.do("DELETE", "t.ics", nil, nil), http.StatusNoContent)
+		f.wantAbsent(t, "t.ics")
+	})
+}

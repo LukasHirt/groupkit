@@ -5,6 +5,7 @@
 package ical
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,13 +17,17 @@ import (
 )
 
 // ErrExpandTooLarge reports an expansion whose result would be larger than
-// Expand allows: 16 MiB of iCalendar text.
+// Expand allows: 16 MiB of iCalendar text, or more lines than Parse reads.
 var ErrExpandTooLarge = errors.New("ical: expanded data too large")
 
 // maxExpandedBytes caps the text Expand writes. Each instance copies the
 // master, so a large master times 10,000 instances would otherwise make
 // gigabytes out of a small object.
 const maxExpandedBytes = 16 << 20
+
+// maxExpandedLines caps the lines Expand writes, so that its result parses
+// again: Parse reads at most this many.
+var maxExpandedLines = contentline.DefaultLimits.MaxLines
 
 const (
 	utcLayout   = "20060102T150405Z"
@@ -31,23 +36,28 @@ const (
 )
 
 // Expand implements CALDAV:expand (RFC 4791, section 9.6.5) for the VEVENTs
-// of one calendar object resource. data is the object as stored and win the
-// time range of the expand element; a zero Start or End leaves that side
-// open, as in Occurrences.
+// or the VTODOs of one calendar object resource. data is the object as
+// stored and win the time range of the expand element; a zero Start or End
+// leaves that side open, as in Occurrences. An object with a VEVENT has its
+// VEVENTs expanded; one without a VEVENT has its VTODOs expanded. Below, a
+// VEVENT stands for either; OccurrencesOf says how a VTODO recurs, how long
+// it lasts and when it overlaps a range.
 //
 // The section's rules, and how they are met:
 //
 //   - "the server MUST expand the recurrence set into calendar components
 //     that define exactly one recurrence instance, and MUST return only those
 //     whose scheduled time intersect a specified time range." The instances
-//     are those Occurrences returns for win, so the same limits apply (100
+//     are those OccurrencesOf returns for win, so the same limits apply (100
 //     years, 10,000 occurrences) and an EXDATE removes one. An instance
 //     taken from an override is a copy of the override; any other is a copy
-//     of the master with DTSTART, and DTEND if it has one, moved to the
-//     instance. A DURATION is kept, rewritten only as the next rule says.
+//     of the master with DTSTART, and DTEND or, in a VTODO, DUE if it has
+//     one, moved to the instance. A DURATION is kept, rewritten only as the
+//     next rule says.
 //   - "The server MUST use the same logic as defined for CALDAV:time-range
 //     to determine if a recurrence instance intersects the specified time
-//     range." Occurrences applies the overlap rule of section 9.9.
+//     range." OccurrencesOf applies the rules of section 9.9, for VEVENT and
+//     for VTODO.
 //   - "Recurring components, other than the initial instance, MUST include
 //     a RECURRENCE-ID property indicating which instance they refer to."
 //     Every instance of a recurring event gets one, the first included.
@@ -65,7 +75,8 @@ const (
 //     same reason a relative TRIGGER with weeks or days in a VALARM, when
 //     the time it refers to has a TZID, is rewritten as its exact offset,
 //     such as -PT23H for -P1D across a change of offset, so the alarm
-//     fires when it did. The DURATION between the repetitions of an alarm
+//     fires when it did; in a VTODO, RELATED=END refers to DUE. The
+//     DURATION between the repetitions of an alarm
 //     is kept: with days, its steps across a change of offset differ in
 //     length, which one DURATION cannot say. DATE values and floating
 //     times have no time zone reference and stay as they are.
@@ -73,17 +84,21 @@ const (
 // A VEVENT that does not recur is its own single instance: it is returned
 // only when it overlaps win, with its times converted as above, and
 // without a RECURRENCE-ID. When nothing overlaps, the result is the
-// VCALENDAR without any VEVENT. When the object has one VEVENT that does
-// not recur, overlaps win and refers to no time zone, data itself is
-// returned, byte for byte.
-// Objects without a VEVENT, such as task lists, are returned unchanged. A
-// master VEVENT without DTSTART has no instance, so the result then holds
-// no VEVENT at all, the same answer Matches gives for the object.
+// VCALENDAR without any VEVENT. When the object has one VEVENT (or VTODO)
+// that does not recur, overlaps win and refers to no time zone, data
+// itself is returned, byte for byte. Objects with neither VEVENT nor VTODO,
+// such as journals, are returned unchanged. A master VEVENT without DTSTART
+// has no instance, so the result then holds no VEVENT at all, the same
+// answer Matches gives for the object. A VTODO without DTSTART does not
+// recur and keeps its DUE; one with neither DTSTART nor DUE is returned as
+// it is when the VTODO table of section 9.9 says it overlaps win.
 //
 // An override with RANGE=THISANDFUTURE reaches the later instances as
 // Occurrences describes. Each of them is a copy of that override with
-// DTSTART, DTEND if it has one, and RECURRENCE-ID set to the instance, so
-// it takes the override's property values (RFC 5545, section 3.8.4.4).
+// DTSTART, DTEND or, in a VTODO, DUE if it has one, and RECURRENCE-ID set
+// to the instance, so it takes the override's property values (RFC 5545,
+// section 3.8.4.4). A copy of an override without DTSTART gets one, taken
+// from its RECURRENCE-ID and moved to the instance.
 //
 // Only the first master is expanded, as in Occurrences; further ones are
 // left out. Overrides that miss win are left out.
@@ -93,20 +108,21 @@ const (
 //
 // The error wraps ErrInvalid when data does not parse, ErrRecurrence when
 // the recurrence cannot be expanded and ErrExpandTooLarge when the result
-// would be over 16 MiB.
+// would be over 16 MiB or 100,000 lines.
 func Expand(data []byte, res *Resolver, win Range) ([]byte, error) {
 	cal, err := Parse(data)
 	if err != nil {
 		return nil, err
 	}
-	if len(cal.Comps("VEVENT")) == 0 {
+	comp, ok := expandedComponent(cal)
+	if !ok {
 		return data, nil
 	}
 	if res == nil {
 		res = NewResolver(cal)
 	}
 	var master *Component
-	for _, ev := range cal.Comps("VEVENT") {
+	for _, ev := range cal.Comps(comp) {
 		if ev.Prop("RECURRENCE-ID") == nil {
 			master = ev
 			break
@@ -115,15 +131,16 @@ func Expand(data []byte, res *Resolver, win Range) ([]byte, error) {
 	// A single event is a recurrence set of one instance, so it goes
 	// through the same overlap test: "MUST return only those whose
 	// scheduled time intersect a specified time range" (section 9.6.5).
-	// A master without DTSTART has no time and so, as in Matches, no
-	// instance, nor do its overrides.
+	// A VEVENT master without DTSTART has no time and so, as in Matches, no
+	// instance, nor do its overrides. A VTODO without one is read by the
+	// rows of the VTODO table that have none.
 	var insts []instance
-	if master == nil || master.Prop("DTSTART") != nil {
-		if insts, err = cal.instances(res, nil, win); err != nil {
+	if master == nil || master.Prop("DTSTART") != nil || isTodo(master) {
+		if insts, err = cal.instances(res, nil, win, comp); err != nil {
 			return nil, err
 		}
 	}
-	if len(insts) > 0 && len(cal.Comps("VEVENT")) == 1 && !isRecurring(cal) && !refersToZones(cal) {
+	if len(insts) > 0 && len(cal.Comps(comp)) == 1 && !isRecurring(cal, comp) && !refersToZones(cal) {
 		return data, nil
 	}
 
@@ -131,10 +148,16 @@ func Expand(data []byte, res *Resolver, win Range) ([]byte, error) {
 	for _, p := range cal.Props {
 		b = foldLine(b, p.line())
 	}
+	// lines counts the lines written; the closing END line is one more.
+	lines := bytes.Count(b, []byte{'\n'}) + 1
 	add := func(c *Component) error {
+		n := len(b)
 		b = c.appendTo(b)
 		if len(b) > maxExpandedBytes {
 			return fmt.Errorf("%w: more than %d bytes", ErrExpandTooLarge, maxExpandedBytes)
+		}
+		if lines += bytes.Count(b[n:], []byte{'\n'}); lines > maxExpandedLines {
+			return fmt.Errorf("%w: more than %d lines", ErrExpandTooLarge, maxExpandedLines)
 		}
 		return nil
 	}
@@ -143,7 +166,7 @@ func Expand(data []byte, res *Resolver, win Range) ([]byte, error) {
 		switch {
 		case contentline.EqualFoldASCII(ch.Name, "VTIMEZONE"):
 			// RFC 4791, section 9.6.5: no VTIMEZONE in the result.
-		case contentline.EqualFoldASCII(ch.Name, "VEVENT"):
+		case contentline.EqualFoldASCII(ch.Name, comp):
 			if done {
 				continue
 			}
@@ -168,11 +191,23 @@ func Expand(data []byte, res *Resolver, win Range) ([]byte, error) {
 	return foldLine(b, "END:"+cal.Name), nil
 }
 
-// isRecurring reports whether the VEVENTs of cal form a recurrence set
-// rather than one plain event: one has an RRULE, RDATE or EXDATE, or there
-// is an override.
-func isRecurring(cal *Calendar) bool {
-	for _, ev := range cal.Comps("VEVENT") {
+// expandedComponent returns the component Expand and LimitRecurrenceSet
+// work on: VEVENT when cal has one, else VTODO when it has one. RFC 4791,
+// section 4.1, puts one type of component in an object.
+func expandedComponent(cal *Calendar) (string, bool) {
+	for _, name := range []string{"VEVENT", "VTODO"} {
+		if len(cal.Comps(name)) > 0 {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// isRecurring reports whether the comp components of cal form a recurrence
+// set rather than one plain event or task: one has an RRULE, RDATE or
+// EXDATE, or there is an override.
+func isRecurring(cal *Calendar, comp string) bool {
+	for _, ev := range cal.Comps(comp) {
 		for _, name := range []string{"RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"} {
 			if ev.Prop(name) != nil {
 				return true
@@ -281,7 +316,7 @@ func exactTriggers(res *Resolver, c *Component, in instance) {
 		}
 		zone, anchor := start, in.Start
 		if trig.end {
-			zone, anchor = zoneOf(c, "DTEND", start), in.End
+			zone, anchor = zoneOf(c, endProp(c), start), in.End
 		}
 		if zone.Date || zone.UTC || zone.TZID == "" {
 			continue
@@ -320,8 +355,9 @@ func formatExactDuration(d time.Duration) string {
 	return string(b)
 }
 
-// moveInstance sets DTSTART, DTEND when there is one, and RECURRENCE-ID of
-// c, a copy of the master or of a THISANDFUTURE override, to the instance.
+// moveInstance sets DTSTART, DTEND or, in a VTODO, DUE when there is one,
+// and RECURRENCE-ID of c, a copy of the master or of a THISANDFUTURE
+// override, to the instance.
 // RECURRENCE-ID takes the form of DTSTART when c has none (RFC 5545,
 // section 3.8.4.4: it "MUST have the same value type as the "DTSTART"
 // property") and loses any RANGE.
@@ -332,6 +368,11 @@ func moveInstance(c *Component, in instance) error {
 		// RECURRENCE-ID. The master always has one, or it would not have
 		// been read.
 		if rid == nil {
+			if isTodo(c) {
+				// A VTODO without DTSTART does not recur: it stays at its
+				// DUE, if any (RFC 5545, section 3.8.2.4).
+				return nil
+			}
 			return recurErr("VEVENT without DTSTART")
 		}
 		dt := cloneProps([]Property{*rid})[0]
@@ -343,7 +384,7 @@ func moveInstance(c *Component, in instance) error {
 	start := c.Prop("DTSTART")
 	kind := valueKind(*start)
 	setTime(start, kind, in.Start)
-	if end := c.Prop("DTEND"); end != nil {
+	if end := c.Prop(endProp(c)); end != nil {
 		setTime(end, valueKind(*end), in.End)
 	}
 	if in.RecurrenceID.IsZero() {
@@ -432,9 +473,11 @@ func zonesToUTC(res *Resolver, c *Component) {
 }
 
 // LimitRecurrenceSet implements CALDAV:limit-recurrence-set (RFC 4791,
-// section 9.6.6) for the VEVENTs of one calendar object resource: it keeps
-// the master and every other component and leaves out the overrides that do
-// not affect win. A zero Start or End of win leaves that side open.
+// section 9.6.6) for the VEVENTs, or without them the VTODOs, of one
+// calendar object resource: it keeps the master and every other component
+// and leaves out the overrides that do not affect win. A zero Start or End
+// of win leaves that side open. For a VTODO, read VEVENT below as VTODO;
+// its times and its overlap are those of OccurrencesOf.
 //
 // The section's rules, and how they are met:
 //
@@ -448,7 +491,7 @@ func zonesToUTC(res *Resolver, c *Component) {
 //     as long as the master's instances, or as the override when there is
 //     no master.
 //   - "The server MUST use the same logic as defined for CALDAV:time-range"
-//     (section 9.9): the overlap rule of Occurrences.
+//     (section 9.9): the overlap rules of OccurrencesOf.
 //   - "Overridden components that have a RANGE parameter on their
 //     RECURRENCE-ID property ... MUST be included" when "some of those
 //     instances may fall within the specified time range or may have
@@ -460,8 +503,8 @@ func zonesToUTC(res *Resolver, c *Component) {
 //
 // The VTIMEZONEs are kept: the result is still a recurrence set in its own
 // zones. When no override is left out, data itself is returned, byte for
-// byte; otherwise the object is encoded again without them. Objects without
-// a VEVENT are returned unchanged.
+// byte; otherwise the object is encoded again without them. Objects with
+// neither VEVENT nor VTODO are returned unchanged.
 //
 // Values are turned into instants by res, or by NewResolver for the parsed
 // data when res is nil. Floating times and dates are read in UTC.
@@ -476,9 +519,13 @@ func LimitRecurrenceSet(data []byte, res *Resolver, win Range) ([]byte, error) {
 	if res == nil {
 		res = NewResolver(cal)
 	}
-	x := expansion{res: res}
+	comp, ok := expandedComponent(cal)
+	if !ok {
+		return data, nil
+	}
+	x := expansion{res: res, comp: comp}
 	var overrides []*Component
-	for _, ev := range cal.Comps("VEVENT") {
+	for _, ev := range cal.Comps(comp) {
 		if ev.Prop("RECURRENCE-ID") != nil {
 			overrides = append(overrides, ev)
 		}
@@ -491,15 +538,20 @@ func LimitRecurrenceSet(data []byte, res *Resolver, win Range) ([]byte, error) {
 		return nil, err
 	}
 	var masterLen *length
+	// masterRow is the row of the VTODO table the master's instances are
+	// tested by; rowEvent for a VEVENT.
+	masterRow := rowEvent
 	reaches := map[*Component]bool{}
-	// A master without DTSTART has no instances, as in Expand and Matches,
-	// so each override is decided on its own times and length.
+	// A master without DTSTART has no instances anchored on it: a VEVENT
+	// has none at all, as in Expand and Matches, and a VTODO does not recur
+	// (RFC 5545, section 3.8.2.4). So each override is decided on its own
+	// times and length.
 	if set.master != nil && set.master.Prop("DTSTART") != nil {
 		ms, err := x.readMaster(set.master)
 		if err != nil {
 			return nil, err
 		}
-		masterLen = &ms.length
+		masterLen, masterRow = &ms.length, ms.row
 		if len(set.ranges) > 0 {
 			// The later instances a THISANDFUTURE override reaches, at
 			// their original times and at their moved ones.
@@ -512,7 +564,7 @@ func LimitRecurrenceSet(data []byte, res *Resolver, win Range) ([]byte, error) {
 					reaches[g.comp] = true
 				}
 			}
-			insts, err := cal.instances(res, nil, win)
+			insts, err := cal.instances(res, nil, win, comp)
 			if err != nil {
 				return nil, err
 			}
@@ -532,21 +584,22 @@ func LimitRecurrenceSet(data []byte, res *Resolver, win Range) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if overlaps(cur, win.Start, win.End) {
+		if (instance{Occurrence: cur, row: rowOf(ev)}).overlapsIn(win.Start, win.End) {
 			continue
 		}
 		p := ev.Prop("RECURRENCE-ID")
 		rid, _ := ParseDateTime(p.Value, p.Params) // read by x.override
-		l := masterLen
+		l, row := masterLen, masterRow
 		if l == nil {
+			row = rowOf(ev)
 			own, err := x.length(ev, rid)
 			if err != nil {
 				return nil, err
 			}
 			l = &own
 		}
-		orig := Occurrence{Start: cur.RecurrenceID, End: x.end(*l, rid, cur.RecurrenceID)}
-		if overlaps(orig, win.Start, win.End) {
+		orig := instance{Occurrence: Occurrence{Start: cur.RecurrenceID, End: x.end(*l, rid, cur.RecurrenceID)}, row: row}
+		if orig.overlapsIn(win.Start, win.End) {
 			continue
 		}
 		drop[ev] = true

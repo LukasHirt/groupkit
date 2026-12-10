@@ -4,13 +4,32 @@
 
 // Package caldav serves calendars over CalDAV (RFC 4791) from a store.
 //
-// The engine stores and queries events (VEVENT) only. A calendar advertises
-// VEVENT as its supported-calendar-component-set, whatever set is stored for
-// it, and a PUT of any other component is refused. MKCALENDAR and extended
-// MKCOL refuse a component set without VEVENT with 403 and the
-// supported-calendar-component precondition, so a client that wants a task
-// list fails at once; a set with VEVENT and other components is created and
-// keeps the set.
+// The engine stores events (VEVENT) and tasks (VTODO). A calendar advertises
+// as its supported-calendar-component-set (RFC 4791 section 5.2.3) the set
+// stored for it, limited to those two. A calendar stored without a set, or
+// with a set that holds neither, advertises VEVENT, as it always has. A PUT
+// of a component outside the advertised set is refused with 403 and the
+// supported-calendar-component precondition (section 5.3.2.1).
+//
+// MKCALENDAR and extended MKCOL store the component set as sent when it holds
+// VEVENT or VTODO, so a client can create a task list. A set that holds
+// neither cannot be set. Component names are compared case-insensitively.
+//
+// When a property in a MKCALENDAR or extended MKCOL body cannot be set,
+// nothing is created. MKCALENDAR answers 207 Multi-Status (RFC 4791 section
+// 5.3.1.1) and extended MKCOL 403 with a DAV:mkcol-response (RFC 5689
+// section 3). Each property that failed has its own status (RFC 4918 section
+// 9.2.1): 403 with cannot-modify-protected-property for a protected one, 409
+// for a value that does not fit (with CALDAV:valid-calendar-data for a time
+// zone that is not one VTIMEZONE), 403 for a component set the engine does
+// not serve, 403 with valid-resourcetype for a resourcetype that is not a
+// calendar. Every other property in the body is 424 Failed Dependency. A
+// name that exists stays a 405.
+//
+// A calendar-query time-range on VTODO is evaluated by the VTODO table of
+// RFC 4791 section 9.9, against every instance of a repeating task (see
+// ical.Calendar.OccurrencesOf). Filters by component, property and text, and
+// calendar-data expand and limit-recurrence-set, work on tasks as on events.
 package caldav
 
 import (
@@ -147,6 +166,12 @@ var davHeader = dav.ComplianceHeader(dav.CalDAVClasses()...)
 // A 401 carries no WWW-Authenticate header: the server that composes this
 // handler adds the challenge.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "MKCALENDAR" || r.Method == "MKCOL" {
+		// Every answer to these is uncacheable: RFC 4791 section 5.3.1 makes
+		// the header a MUST for MKCALENDAR, and RFC 4918 section 9.3 says
+		// MKCOL responses are not cacheable.
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	if r.Method == http.MethodOptions && r.URL.Path == "*" {
 		w.Header().Set("DAV", davHeader)
 		w.WriteHeader(http.StatusOK)

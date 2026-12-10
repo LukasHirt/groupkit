@@ -268,15 +268,16 @@ func TestQueryClientBodies(t *testing.T) {
 		t.Fatalf("uid: got %v", bases(r))
 	}
 
-	// A VTODO query matches nothing in an event-only filter, and the VTODO
-	// itself when asked for.
+	// A VTODO time-range holds for a task with neither DTSTART, DUE,
+	// COMPLETED nor CREATED (RFC 4791, section 9.9, last row: TRUE), and the
+	// VTODO matches by name too.
 	todo := `<?xml version="1.0"?>
 <C:calendar-query xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:D="DAV:">
   <D:prop><D:getetag/></D:prop>
   <C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VTODO"><C:time-range start="20260301T000000Z" end="20260401T000000Z"/></C:comp-filter></C:comp-filter></C:filter>
 </C:calendar-query>`
 	r = parseReply(t, f.report(calURL, todo))
-	if len(r.hrefs) != 0 {
+	if !slices.Equal(bases(r), []string{"todo.ics"}) {
 		t.Errorf("VTODO time-range: got %v", bases(r))
 	}
 	todoByName := strings.Replace(todo, `<C:time-range start="20260301T000000Z" end="20260401T000000Z"/>`, "", 1)
@@ -1286,5 +1287,80 @@ func TestCalendarQueryAlarmTooLarge(t *testing.T) {
 	if last.Child(dav.Href).Text != calURL || !strings.Contains(last.Child(dav.Status).Text, "507") ||
 		last.Child(dav.ErrorEl).Child(dav.NumberOfMatchesWithinLimits) == nil {
 		t.Errorf("last response is not the 507: %v", r.hrefs)
+	}
+}
+
+// vtodo builds a VTODO block; the UID is t1 unless a line sets one.
+func vtodo(lines ...string) string {
+	uid := "UID:t1\r\n"
+	for _, l := range lines {
+		if strings.HasPrefix(l, "UID:") {
+			uid = ""
+		}
+	}
+	return "BEGIN:VTODO\r\n" + uid + "DTSTAMP:20260101T000000Z\r\n" + strings.Join(lines, "\r\n") + "\r\nEND:VTODO\r\n"
+}
+
+// TestCalendarQueryTodoTimeRange checks the VTODO time-range of RFC 4791,
+// section 9.9, through a calendar-query.
+func TestCalendarQueryTodoTimeRange(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "due.ics", wrapCal(vtodo("UID:due", "DUE:20260310T100000Z")))
+	f.put(t, "span.ics", wrapCal(vtodo("UID:span", "DTSTART:20260312T090000Z", "DUE:20260312T100000Z")))
+	// Mondays 10:00 to 11:00 in Prague: 08:00Z in summer time.
+	f.put(t, "weekly.ics", wrapCal(pragueVTZ+vtodo("UID:weekly", "DTSTART;"+prague+":20260316T100000",
+		"DURATION:PT1H", "RRULE:FREQ=WEEKLY")))
+	// A rule without DTSTART: one instance at DUE (RFC 5545, section 3.8.2.4).
+	f.put(t, "norule.ics", wrapCal(vtodo("UID:norule", "DUE:20260311T100000Z", "RRULE:FREQ=DAILY")))
+	// Neither DTSTART, DUE, COMPLETED nor CREATED: in every range.
+	f.put(t, "someday.ics", wrapCal(vtodo("UID:someday", "SUMMARY:Someday")))
+	f.put(t, "event.ics", wrapCal(vev("UID:event", "DTSTART:20260310T090000Z", "DURATION:PT1H")))
+
+	todoQuery := func(start, end string) string {
+		return query(`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VTODO"><C:time-range` +
+			trAttrs(start, end) + `/></C:comp-filter></C:comp-filter></C:filter>`)
+	}
+	tests := []struct {
+		name, start, end string
+		want             []string
+	}{
+		{"range ending at DUE", "20260310T090000Z", "20260310T100000Z", []string{"due.ics", "someday.ics"}},
+		{"range starting at DUE", "20260310T100000Z", "20260310T110000Z", []string{"someday.ics"}},
+		{"inside DTSTART to DUE", "20260312T093000Z", "20260312T093100Z", []string{"someday.ics", "span.ics"}},
+		{"a later instance", "20260406T080000Z", "20260406T083000Z", []string{"someday.ics", "weekly.ics"}},
+		{"at an instance's end", "20260406T090000Z", "20260406T090100Z", []string{"someday.ics", "weekly.ics"}},
+		{"a Tuesday", "20260407T080000Z", "20260407T083000Z", []string{"someday.ics"}},
+		{"the DUE of the rule without DTSTART", "20260311T090000Z", "20260311T100000Z", []string{"norule.ics", "someday.ics"}},
+		{"a day after it", "20260312T090000Z", "20260312T093000Z", []string{"someday.ics", "span.ics"}},
+		{"open end", "20260601T000000Z", "", []string{"someday.ics", "weekly.ics"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := parseReply(t, f.report(calURL, todoQuery(tt.start, tt.end)))
+			got := bases(r)
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCalendarQueryTodoIncompleteFilter sends the filter Apple Reminders
+// uses for open tasks: COMPLETED not defined and STATUS NEEDS-ACTION.
+func TestCalendarQueryTodoIncompleteFilter(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "open.ics", wrapCal(vtodo("UID:open", "SUMMARY:Open", "STATUS:NEEDS-ACTION", "DUE:20260310T100000Z")))
+	f.put(t, "done.ics", wrapCal(vtodo("UID:done", "SUMMARY:Done", "STATUS:COMPLETED", "COMPLETED:20260309T100000Z")))
+	f.put(t, "busy.ics", wrapCal(vtodo("UID:busy", "SUMMARY:Busy", "STATUS:IN-PROCESS")))
+	f.put(t, "stale.ics", wrapCal(vtodo("UID:stale", "SUMMARY:Stale", "STATUS:NEEDS-ACTION", "COMPLETED:20260309T100000Z")))
+	f.put(t, "event.ics", wrapCal(vev("UID:event", "DTSTART:20260310T090000Z", "STATUS:CONFIRMED")))
+	body := query(`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VTODO">` +
+		`<C:prop-filter name="COMPLETED"><C:is-not-defined/></C:prop-filter>` +
+		`<C:prop-filter name="STATUS"><C:text-match collation="i;ascii-casemap">NEEDS-ACTION</C:text-match></C:prop-filter>` +
+		`</C:comp-filter></C:comp-filter></C:filter>`)
+	r := parseReply(t, f.report(calURL, body))
+	if got := bases(r); !slices.Equal(got, []string{"open.ics"}) {
+		t.Errorf("got %v, want [open.ics]", got)
 	}
 }

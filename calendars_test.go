@@ -510,3 +510,259 @@ func TestCalendarsWithEmptyPrefix(t *testing.T) {
 		t.Errorf("GET under a prefix that is not mounted = %d", w.Code)
 	}
 }
+
+// taskLists returns the names of owner's calendars whose stored set holds
+// VTODO.
+func taskLists(t *testing.T, st store.Store, owner string) []string {
+	t.Helper()
+	var out []string
+	for _, c := range listKinds(t, st, owner, store.KindCalendar) {
+		if slices.ContainsFunc(c.Props.Components, func(s string) bool { return strings.EqualFold(s, "VTODO") }) {
+			out = append(out, c.Ref.Name)
+		}
+	}
+	return out
+}
+
+func TestEnsureDefaultTaskListCreates(t *testing.T) {
+	ctx := t.Context()
+	t.Run("new owner, idempotent", func(t *testing.T) {
+		st := memory.New()
+		for range 2 {
+			if err := groupkit.EnsureDefaultTaskList(ctx, st, "alice"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cals := listKinds(t, st, "alice", store.KindCalendar)
+		if len(cals) != 1 || cals[0].Ref.Name != "tasks" || cals[0].Props.DisplayName != "Tasks" ||
+			!slices.Equal(cals[0].Props.Components, []string{"VTODO"}) {
+			t.Fatalf("calendars = %+v", cals)
+		}
+		if books := listKinds(t, st, "alice", store.KindAddressBook); len(books) != 0 {
+			t.Errorf("books = %+v, want none", books)
+		}
+		if got := listKinds(t, st, "bob", store.KindCalendar); len(got) != 0 {
+			t.Errorf("other owner got %v", got)
+		}
+	})
+	t.Run("next to the default calendar", func(t *testing.T) {
+		st := memory.New()
+		if err := groupkit.EnsureDefaultCollections(ctx, st, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		if err := groupkit.EnsureDefaultTaskList(ctx, st, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskLists(t, st, "alice"); !slices.Equal(got, []string{"tasks"}) {
+			t.Fatalf("task lists = %v", got)
+		}
+		if n := len(listKinds(t, st, "alice", store.KindCalendar)); n != 2 {
+			t.Errorf("calendars = %d, want personal and tasks", n)
+		}
+	})
+	t.Run("events calendars do not count", func(t *testing.T) {
+		st := memory.New()
+		for name, comps := range map[string][]string{"none": nil, "events": {"VEVENT"}, "journal": {"VJOURNAL"}} {
+			ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: name}
+			if _, err := st.CreateCollection(ctx, ref, store.Props{Components: comps}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := groupkit.EnsureDefaultTaskList(ctx, st, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskLists(t, st, "alice"); !slices.Equal(got, []string{"tasks"}) {
+			t.Fatalf("task lists = %v", got)
+		}
+	})
+	t.Run("an events calendar already called tasks", func(t *testing.T) {
+		st := memory.New()
+		ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: "tasks"}
+		if _, err := st.CreateCollection(ctx, ref, store.Props{DisplayName: "Mine", Components: []string{"VEVENT"}}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := groupkit.EnsureDefaultTaskList(ctx, st, "alice"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := taskLists(t, st, "alice")
+		if len(got) != 1 || got[0] == "tasks" {
+			t.Fatalf("task lists = %v, want one under another name", got)
+		}
+		for _, c := range listKinds(t, st, "alice", store.KindCalendar) {
+			if c.Ref.Name == "tasks" && (c.Props.DisplayName != "Mine" || !slices.Equal(c.Props.Components, []string{"VEVENT"})) {
+				t.Errorf("existing calendar changed: %+v", c)
+			}
+			if c.Ref.Name == got[0] && c.Props.DisplayName != "Tasks" {
+				t.Errorf("task list = %+v", c)
+			}
+		}
+	})
+	t.Run("concurrent", func(t *testing.T) {
+		st := memory.New()
+		ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: "tasks"}
+		if _, err := st.CreateCollection(ctx, ref, store.Props{Components: []string{"VEVENT"}}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 16)
+		for range cap(errs) {
+			wg.Go(func() { errs <- groupkit.EnsureDefaultTaskList(ctx, st, "alice") })
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Error(err)
+			}
+		}
+		if got := taskLists(t, st, "alice"); len(got) != 1 {
+			t.Fatalf("task lists = %v, want exactly one", got)
+		}
+	})
+	t.Run("every name taken by an events calendar", func(t *testing.T) {
+		st := memory.New()
+		for _, name := range []string{"tasks", "tasks-2", "tasks-3", "tasks-4", "tasks-5"} {
+			ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: name}
+			if _, err := st.CreateCollection(ctx, ref, store.Props{Components: []string{"VEVENT"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := groupkit.EnsureDefaultTaskList(ctx, st, "alice")
+		if err == nil || !strings.Contains(err.Error(), "tasks, tasks-2, tasks-3, tasks-4 and tasks-5") {
+			t.Errorf("err = %v, want one naming the calendars plainly", err)
+		}
+		if got := taskLists(t, st, "alice"); len(got) != 0 {
+			t.Errorf("task lists = %v", got)
+		}
+	})
+	t.Run("bad arguments", func(t *testing.T) {
+		if err := groupkit.EnsureDefaultTaskList(ctx, nil, "alice"); err == nil {
+			t.Error("nil store: want an error")
+		}
+		if err := groupkit.EnsureDefaultTaskList(ctx, memory.New(), ""); err == nil {
+			t.Error("empty owner: want an error")
+		}
+	})
+}
+
+func TestEnsureDefaultTaskListSkipsWhenTodoCalendarExists(t *testing.T) {
+	for _, comps := range [][]string{{"VTODO"}, {"VEVENT", "VTODO"}, {"vtodo"}, {"VEVENT", "VJOURNAL", "VTODO"}} {
+		t.Run(strings.Join(comps, ","), func(t *testing.T) {
+			st := memory.New()
+			ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: "work"}
+			if _, err := st.CreateCollection(t.Context(), ref, store.Props{Components: comps}); err != nil {
+				t.Fatal(err)
+			}
+			if err := groupkit.EnsureDefaultTaskList(t.Context(), st, "alice"); err != nil {
+				t.Fatal(err)
+			}
+			if cs := listKinds(t, st, "alice", store.KindCalendar); len(cs) != 1 || cs[0].Ref.Name != "work" {
+				t.Fatalf("calendars = %+v", cs)
+			}
+		})
+	}
+}
+
+// calendarNames returns the sorted names of owner's calendars.
+func calendarNames(t *testing.T, st store.Store, owner string) []string {
+	t.Helper()
+	var out []string
+	for _, c := range listKinds(t, st, owner, store.KindCalendar) {
+		out = append(out, c.Ref.Name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// EnsureDefaultCollections creates no task list, and looks for a calendar that
+// takes events: a task list does not stop it creating personal, whichever
+// function runs first. Calendars that take events by their advertised set
+// still count, as every calendar did before tasks were served.
+func TestEnsureDefaultCollectionsUnchanged(t *testing.T) {
+	ctx := t.Context()
+	t.Run("no task list", func(t *testing.T) {
+		st := memory.New()
+		if err := groupkit.EnsureDefaultCollections(ctx, st, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		if got := taskLists(t, st, "alice"); len(got) != 0 {
+			t.Errorf("task lists = %v, want none", got)
+		}
+	})
+	t.Run("only a task list", func(t *testing.T) {
+		for _, comps := range [][]string{{"VTODO"}, {"vtodo"}, {"VTODO", "VJOURNAL"}} {
+			st := memory.New()
+			ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: "todo"}
+			if _, err := st.CreateCollection(ctx, ref, store.Props{Components: comps}); err != nil {
+				t.Fatal(err)
+			}
+			if err := groupkit.EnsureDefaultCollections(ctx, st, "alice"); err != nil {
+				t.Fatal(err)
+			}
+			if got := calendarNames(t, st, "alice"); !slices.Equal(got, []string{"personal", "todo"}) {
+				t.Errorf("%v: calendars = %v", comps, got)
+			}
+		}
+	})
+	t.Run("calendars that take events count", func(t *testing.T) {
+		for _, comps := range [][]string{nil, {"VEVENT"}, {"vevent"}, {"VEVENT", "VTODO"}, {"VJOURNAL"}} {
+			st := memory.New()
+			ref := store.CollectionRef{Owner: "alice", Kind: store.KindCalendar, Name: "work"}
+			if _, err := st.CreateCollection(ctx, ref, store.Props{Components: comps}); err != nil {
+				t.Fatal(err)
+			}
+			if err := groupkit.EnsureDefaultCollections(ctx, st, "alice"); err != nil {
+				t.Fatal(err)
+			}
+			if got := calendarNames(t, st, "alice"); !slices.Equal(got, []string{"work"}) {
+				t.Errorf("%v: calendars = %v", comps, got)
+			}
+		}
+	})
+	for _, taskListFirst := range []bool{true, false} {
+		name := "collections first"
+		if taskListFirst {
+			name = "task list first"
+		}
+		t.Run(name, func(t *testing.T) {
+			st := memory.New()
+			calls := []func(context.Context, store.Store, string) error{groupkit.EnsureDefaultCollections, groupkit.EnsureDefaultTaskList}
+			if taskListFirst {
+				slices.Reverse(calls)
+			}
+			for range 2 {
+				for _, call := range calls {
+					if err := call(ctx, st, "alice"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got := calendarNames(t, st, "alice"); !slices.Equal(got, []string{"personal", "tasks"}) {
+				t.Errorf("calendars = %v", got)
+			}
+		})
+	}
+}
+
+func TestServerEnsureDefaultTaskList(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		cfg := testConfig("/dav")
+		cfg.DisableCalendars = disabled
+		srv := newServer(t, cfg)
+		if err := srv.EnsureDefaultTaskList(t.Context(), "alice"); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"tasks"}
+		if disabled {
+			want = nil
+		}
+		if got := taskLists(t, cfg.Store, "alice"); !slices.Equal(got, want) {
+			t.Errorf("calendars disabled %v: task lists = %v, want %v", disabled, got, want)
+		}
+	}
+	if err := newServer(t, testConfig("/dav")).EnsureDefaultTaskList(t.Context(), ""); err == nil {
+		t.Error("empty owner: want an error")
+	}
+}

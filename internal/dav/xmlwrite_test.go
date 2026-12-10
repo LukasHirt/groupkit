@@ -595,3 +595,97 @@ func TestNamespacePrefixReuse(t *testing.T) {
 		}
 	}
 }
+
+func TestMkcolResponse(t *testing.T) {
+	rec := httptest.NewRecorder()
+	err := WriteMkcolResponse(rec, http.StatusForbidden, []Propstat{
+		{Status: http.StatusForbidden, Props: []Prop{EmptyProp(SupportedCalendarComponentSet)}},
+		{Status: http.StatusFailedDependency, Props: []Prop{EmptyProp(DisplayName), EmptyProp(N("urn:x", "thing"))}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("status = %d", rec.Code)
+	}
+	root, err := ParseXML(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("%v; %q", err, rec.Body.String())
+	}
+	if root.Name != MkColResponse || len(root.Kids(PropstatEl)) != 2 {
+		t.Fatalf("body = %q", rec.Body.String())
+	}
+	dep := root.Kids(PropstatEl)[1]
+	if dep.Child(Status).Text != "HTTP/1.1 424 Failed Dependency" || dep.Child(PropEl).Child(N("urn:x", "thing")) == nil {
+		t.Errorf("body = %q", rec.Body.String())
+	}
+
+	for name, bad := range map[string][]Propstat{
+		"none":      nil,
+		"no status": {{Props: []Prop{EmptyProp(DisplayName)}}},
+	} {
+		rec := httptest.NewRecorder()
+		if err := WriteMkcolResponse(rec, http.StatusForbidden, bad); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+		if rec.Body.Len() != 0 {
+			t.Errorf("%s: wrote %q", name, rec.Body.String())
+		}
+	}
+}
+
+func TestCreationFailure(t *testing.T) {
+	props := []PropUpdate{{Name: DisplayName}, {Name: GetETag}, {Name: CalendarColor}, {Name: DisplayName}, {Name: GetCTag}, {Name: ResourceType}}
+	failed := []PropFailure{
+		{Name: GetETag, Status: http.StatusForbidden, Precondition: CannotModifyProtectedProperty},
+		{Name: CalendarColor, Status: http.StatusConflict},
+		{Name: GetCTag, Status: http.StatusForbidden, Precondition: CannotModifyProtectedProperty},
+		{Name: GetETag, Status: http.StatusConflict},
+		{Name: ResourceType, Status: http.StatusForbidden, Precondition: ValidResourceType},
+	}
+	stats := FailurePropstats(props, failed)
+	type got struct {
+		status int
+		pre    string
+		props  string
+	}
+	var have []got
+	for _, ps := range stats {
+		g := got{status: ps.Status}
+		if ps.Error != nil {
+			g.pre = ps.Error.Precondition.Local
+		}
+		for _, p := range ps.Props {
+			g.props += p.Name.Local + " "
+		}
+		have = append(have, g)
+	}
+	want := []got{
+		{403, "cannot-modify-protected-property", "getetag getctag "},
+		{409, "", "calendar-color "},
+		{403, "valid-resourcetype", "resourcetype "},
+		{424, "", "displayname "},
+	}
+	if len(have) != len(want) {
+		t.Fatalf("propstats = %+v", have)
+	}
+	for i := range want {
+		if have[i] != want[i] {
+			t.Errorf("propstat %d = %+v, want %+v", i, have[i], want[i])
+		}
+	}
+
+	rec := httptest.NewRecorder()
+	if err := WriteCreationFailure(rec, "MKCALENDAR", "/c/", props, nil); err == nil || rec.Body.Len() != 0 {
+		t.Errorf("no failure: err %v, body %q", err, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	if err := WriteCreationFailure(rec, "MKCALENDAR", "/c/", props, failed); err != nil || rec.Code != http.StatusMultiStatus {
+		t.Errorf("MKCALENDAR: err %v, status %d", err, rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	if err := WriteCreationFailure(rec, "MKCOL", "/c/", props, failed); err != nil || rec.Code != http.StatusForbidden ||
+		!strings.Contains(rec.Body.String(), "<D:mkcol-response") {
+		t.Errorf("MKCOL: err %v, status %d, body %q", err, rec.Code, rec.Body.String())
+	}
+}

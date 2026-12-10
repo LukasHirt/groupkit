@@ -141,6 +141,10 @@ var davHeader = dav.ComplianceHeader(dav.CardDAVClasses()...)
 // A 401 carries no WWW-Authenticate header: the server that composes this
 // handler adds the challenge.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "MKCOL" {
+		// RFC 4918 section 9.3 says MKCOL responses are not cacheable.
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	if r.Method == http.MethodOptions && r.URL.Path == "*" {
 		w.Header().Set("DAV", davHeader)
 		w.WriteHeader(http.StatusOK)

@@ -59,7 +59,9 @@ func TestPropertyWithChildElementsIsRejected(t *testing.T) {
 			`<C:addressbook-description>` + bad + `</C:addressbook-description>`,
 		} {
 			f := emptyFixture(t, memory.New())
-			wantStatus(t, f.doPath("MKCOL", newURL, mkcolBody(p), nil), http.StatusBadRequest)
+			if got := mkcolFailure(t, f.doPath("MKCOL", newURL, mkcolBody(p), nil)); len(got) != 1 {
+				t.Errorf("%s: %v", p, got)
+			}
 			if _, err := f.getBook(t, newRef); err == nil {
 				t.Errorf("%s: book was created", p)
 			}
@@ -70,12 +72,10 @@ func TestPropertyWithChildElementsIsRejected(t *testing.T) {
 		before, _ := f.getBook(t, objRef)
 		rec := f.doPath("PROPPATCH", objBase, patchBody(
 			`<D:set><D:prop><D:displayname>`+bad+`</D:displayname><C:addressbook-description>ok</C:addressbook-description></D:prop></D:set>`), nil)
-		r := parseReply(t, rec)
-		if len(r.props[0][403]) != 1 || r.props[0][403][0].Name != dav.DisplayName {
-			t.Errorf("403 = %v", r.props[0][403])
-		}
-		if len(r.props[0][424]) != 1 || r.props[0][424][0].Name != dav.AddressbookDescription {
-			t.Errorf("424 = %v", r.props[0][424])
+		got := proppatchResults(t, rec)
+		if len(got) != 2 || got["displayname"] != (propResult{status: http.StatusConflict}) ||
+			got["addressbook-description"].status != http.StatusFailedDependency {
+			t.Errorf("results = %v", got)
 		}
 		after, _ := f.getBook(t, objRef)
 		if !reflect.DeepEqual(before.Props, after.Props) {
@@ -102,9 +102,8 @@ func TestProppatchDuplicateNamesLastWinsListedOnce(t *testing.T) {
 	rec = f.doPath("PROPPATCH", objBase, patchBody(
 		`<D:set><D:prop><D:displayname>`+strings.Repeat("x", 256)+`</D:displayname></D:prop></D:set>`+
 			`<D:set><D:prop><D:displayname>fine</D:displayname></D:prop></D:set>`), nil)
-	r = parseReply(t, rec)
-	if len(r.props[0][403]) != 1 || len(r.props[0][424]) != 0 {
-		t.Errorf("403 = %v, 424 = %v", r.props[0][403], r.props[0][424])
+	if got := proppatchResults(t, rec); len(got) != 1 || got["displayname"].status != http.StatusConflict {
+		t.Errorf("results = %v, want displayname 409 only", got)
 	}
 }
 

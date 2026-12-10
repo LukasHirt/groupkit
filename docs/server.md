@@ -165,11 +165,47 @@ Calendars are created with `MKCALENDAR`, or with an extended `MKCOL` whose
 `MKCOL` that names `addressbook`. Both answer 201 with a `Location` header.
 Creating a name that exists answers 405 with an `Allow` header.
 
+When a property in the request body cannot be set, nothing is created and
+each property is reported. `MKCALENDAR` answers 207 with a `multistatus`
+(RFC 4791 section 5.3.1.1), extended `MKCOL` answers 403 with a
+`mkcol-response` (RFC 5689 section 3). The statuses are those of RFC 4918
+section 9.2.1:
+
+| Property | Status |
+|---|---|
+| A protected or computed property, such as `getetag`, `getctag` or any unknown `DAV:` property | 403 with `cannot-modify-protected-property` |
+| A value that does not fit: a bad colour, an order that is not a number in range, a name or description over its limit, a malformed component set | 409 |
+| A `calendar-timezone` that is not one `VTIMEZONE` in an iCalendar object | 409 with `valid-calendar-data` |
+| A component set that holds neither `VEVENT` nor `VTODO` | 403 |
+| A `resourcetype` that is not a calendar (or, for `MKCOL` under address books, not an address book) | 403 with `valid-resourcetype` |
+| Every other property in the body | 424 |
+
+<!-- claim: TestCreateFailureStatuses -->
+<!-- claim: TestMkcolFailureStatuses -->
+<!-- claim: TestCreateFailureOnExistingNameIs405 -->
+A name that exists still answers 405, whatever the body holds.
+
+`PROPPATCH` is atomic (RFC 4918 section 9.2). If one property cannot be changed,
+nothing is, and the 207 reports each property with the statuses above. Setting
+a property the server does not store, such as one from another namespace, gets
+403 without a precondition. Removing one is not an error (RFC 4918 section
+14.23): it is answered 200 and changes nothing. `supported-calendar-component-set` and every `DAV:`
+property except `displayname` are protected. The other properties get 424.
+
+<!-- claim: TestProppatchDenied -->
+<!-- claim: TestProppatchRemoveAbsentProperty -->
+These rules cover calendars and address books alike.
+
 Client-visible properties of a collection: the display name (up to 255
 bytes) and the description (up to 4096 bytes) for both kinds, and for
 calendars also the Apple calendar colour, the order, a time zone and the set of
 components. The component set can be given when the calendar is created and
-cannot be changed afterwards.
+cannot be changed afterwards. The server stores events (`VEVENT`) and tasks
+(`VTODO`): a calendar created with `VTODO` alone is a task list, one with both
+takes both, and one created without a set takes events only. Before v1.1.0 the
+server served events only, so a calendar a client created earlier with `VEVENT`
+and `VTODO` advertised `VEVENT` alone. From v1.1.0 it advertises both and takes
+tasks, and clients start syncing the tasks in it.
 
 ## Mounting the handlers
 
@@ -239,9 +275,14 @@ that disconnects cancels its request.
 
 `groupkit.EnsureDefaultCollections(ctx, store, owner)` creates an address
 book named `contacts` (display name "Contacts") and a calendar named
-`personal` (display name "Personal", for events), each only if the owner has no
-collection of that kind. The check does not look at names: an owner who has
-only an address book called `family` gets no `contacts`. It is safe to call
+`personal` (display name "Personal", for events). It creates the address book
+only if the owner has none, and the calendar only if the owner has no calendar
+that takes events, by the same rule `PUT` applies: the calendar's component set
+holds `VEVENT`, or holds neither `VEVENT` nor `VTODO`, or there is none. A
+task list, whose set holds `VTODO` without `VEVENT`, does not count. Before
+v1.1.0 every calendar took events, so for data from then the result is the
+same. The check does not look at names: an owner who has only an address book
+called `family` gets no `contacts`. It is safe to call
 repeatedly and from several goroutines. The `owner` argument is the store
 owner, not the name in the URL.
 
@@ -254,8 +295,30 @@ book when `DisableAddressBooks` is set and the calendar when
 <!-- claim: TestServerEnsureDefaultCollectionsRespectsFlags -->
 The server never calls either function itself. Call one when you create a
 user, so that clients find a place to save their first event or contact. A
-user who deletes every calendar gets `personal` back the next time the program
-calls it.
+user who deletes every events calendar gets `personal` back the next time the
+program calls it.
+
+`groupkit.EnsureDefaultTaskList(ctx, store, owner)` creates a task list: a
+calendar named `tasks` (display name "Tasks") with the component set `VTODO`.
+It does nothing when the owner already has a calendar whose stored component
+set holds `VTODO`, whatever it is called, so a calendar that takes events and
+tasks counts. A calendar stored without a set takes events only and does not.
+If an events calendar is already called `tasks`, the list is created as
+`tasks-2` (up to `tasks-5`). Like `EnsureDefaultCollections`, it is safe to call
+repeatedly and from several goroutines, and a user who deletes every task list
+gets one back the next time the program calls it. A program that does not want
+that has to remember on its side that the list was created once.
+
+<!-- claim: TestEnsureDefaultTaskListCreates -->
+<!-- claim: TestEnsureDefaultTaskListSkipsWhenTodoCalendarExists -->
+<!-- claim: TestEnsureDefaultCollectionsUnchanged -->
+<!-- claim: TestServerEnsureDefaultTaskList -->
+The two functions are independent. `EnsureDefaultCollections` creates no task
+list, `EnsureDefaultTaskList` creates no events calendar, and neither one's
+collection stops the other from creating its own, so a program can call them
+in either order and an owner with only a task list still gets `personal`.
+`Server.EnsureDefaultTaskList(ctx, owner)` uses the store from the `Config` and
+does nothing when `DisableCalendars` is set.
 
 ## Limits
 
@@ -311,7 +374,8 @@ one href.
 
 | Request | Answer |
 |---|---|
-| `PUT` of a task or journal (`VTODO`, `VJOURNAL`), or creating a calendar that holds only tasks | 403 `supported-calendar-component` |
+| `PUT` of a component the calendar does not take (a task into an events-only calendar, an event into a task list, a journal `VJOURNAL` anywhere) | 403 `supported-calendar-component` |
+| `MKCALENDAR` or extended `MKCOL` with a property that cannot be set | 207 or 403 with a status per property; see URL layout above |
 | `PUT` of data that is not valid iCalendar, including an object without a UID and an event, a recurring master or an override, without a `DTSTART` | 403 `valid-calendar-data` |
 | `PUT` of an iCalendar object with a `METHOD` property, with several UIDs, or with several component types | 403 `valid-calendar-object-resource` |
 | `PUT` of a vCard 2.1 card | 403 `supported-address-data` |
@@ -320,18 +384,29 @@ one href.
 | `free-busy-query` and any other unknown `REPORT` | 403 `supported-report` |
 | A text match with an unknown collation | 403 `supported-collation` |
 | A `sync-collection` with `sync-level` other than 1 | 400 |
-| Scheduling: `PROPPATCH` of `schedule-calendar-transp` and other scheduling properties | 207, with status 403 for those properties; nothing is stored. Reading them gives a 404 property status |
+| Scheduling: `PROPPATCH` setting `schedule-calendar-transp` and other scheduling properties | 207, with status 403 for those properties; nothing is stored. Removing them is answered 200, as they do not exist. Reading them gives a 404 property status |
 | `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `ACL` | 405 with an `Allow` header |
 | `GET` of a collection | 405 |
 | `REPORT` on a home, a principal or an object | 405 |
 
 <!-- claim: TestMoveCopyLockAndACLAre405 -->
 <!-- claim: TestFreeBusyQueryIsUnsupported -->
-<!-- claim: TestCreateWithoutEventsIsRefused -->
+<!-- claim: TestCreateWithoutServedComponentIsRefused -->
+<!-- claim: TestCreateComponentSetFailureResponse -->
+<!-- claim: TestPutEventIntoTaskListRefused -->
 <!-- claim: TestPutUIDConflict -->
 <!-- claim: TestReportDispatch -->
 <!-- claim: TestPutEventWithoutStart -->
 <!-- claim: TestStoredEventWithoutStartIsStillServed -->
+A `PUT` that breaks several of these rules gets the answer for the first
+check it fails, in this order. Data that does not parse, or has no
+`VERSION:2.0` or `PRODID`, is `valid-calendar-data`. A `METHOD` property
+is `valid-calendar-object-resource`, and so are components of more than one
+type. A component the calendar does not take is then
+`supported-calendar-component`. After that, a component without a UID is
+`valid-calendar-data` and several UIDs are `valid-calendar-object-resource`.
+An event without `DTSTART` is checked last, as `valid-calendar-data`.
+
 Sharing, invitations, free-busy lookups, quotas and push notifications are not
 implemented, and their properties are reported as absent. A store can still
 hand a collection to a caller with less than full access; see Access levels
@@ -348,7 +423,8 @@ In a `calendar-query` or `calendar-multiget`, `calendar-data` may hold an
 9.6.6). `expand` returns each instance of a recurring event in its range as
 its own `VEVENT` with a `RECURRENCE-ID` and no `RRULE`, `RDATE` or `EXDATE`,
 with times in UTC and no `VTIMEZONE`. A single event comes back only when
-it overlaps the range. `limit-recurrence-set` returns the
+it overlaps the range. A task works the same way: each instance is its own
+`VTODO`, with `DUE` moved along with `DTSTART`. `limit-recurrence-set` returns the
 master and only the overrides that affect its range. Both follow
 `ical.Expand` and `ical.LimitRecurrenceSet`; see [ical.md](ical.md). An
 element without `start` and `end` as UTC date-times, one whose `end` is not
@@ -356,7 +432,8 @@ after its `start`, or both elements at once get 400. An event whose
 recurrence cannot be expanded gets a 500 status for its `calendar-data`
 property only.
 <!-- claim: TestExpandTooLarge -->
-So does one whose expanded form would be over 16 MiB (`ical.ErrExpandTooLarge`).
+So does one whose expanded form would be over 16 MiB or over 100,000 lines,
+the most `ical.Parse` reads (`ical.ErrExpandTooLarge`).
 That cap is fixed and does not follow `MaxObjectSize`: with a limit near or
 above 16 MiB, a stored object can be too large to expand.
 `sync-collection` ignores these elements and returns the stored object.
@@ -364,12 +441,24 @@ above 16 MiB, a stored object can be too large to expand.
 <!-- claim: TestCalendarQueryAlarmTimeRange -->
 A `time-range` inside a `VALARM` `comp-filter` matches alarms that trigger
 in the range (RFC 4791, section 9.9), at their trigger times for every
-instance of the event and every repetition. The handler matches with
+instance of the event or task and every repetition. The handler matches with
 `ical.Calendar.MatchFilter`; see [ical.md](ical.md).
 <!-- claim: TestCalendarQueryAlarmTooLarge -->
 An object whose alarms take more work than `MatchFilter` allows is left out
 and the answer ends with a 507 `number-of-matches-within-limits` response for
 the collection, as when a query reaches its object limit.
+
+<!-- claim: TestCalendarQueryTodoTimeRange -->
+A `time-range` inside a `VTODO` `comp-filter` follows the VTODO table of
+RFC 4791, section 9.9. Which row applies depends on whether the task has
+`DTSTART`, `DURATION`, `DUE`, `COMPLETED` and `CREATED`, and a repeating
+task matches when one of its instances does. See "Tasks" in
+[ical.md](ical.md). One limitation applies to this and to every other time
+range: the handler reads floating times and `DATE` values in UTC. Section
+9.9 says to read them in the zone of the request's `timezone` element or
+the calendar's `calendar-timezone`, and the handler does not do that yet.
+A task due on a date can therefore match a range a few hours away from the
+day a client in another zone expects.
 
 ## Sync tokens and change tags
 

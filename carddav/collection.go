@@ -84,7 +84,11 @@ func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, t target, owner 
 		return
 	}
 
+	// Every property is checked, so that each one that cannot be set gets
+	// its own status in the DAV:mkcol-response (RFC 5689 section 3, RFC 4918
+	// section 9.2.1).
 	var props store.Props
+	var failed []dav.PropFailure
 	hasType := false
 	for _, p := range cr.Props {
 		switch p.Name {
@@ -93,8 +97,9 @@ func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, t target, owner 
 		case dav.DisplayName, dav.AddressbookDescription:
 			v, verr := textValue(p.Name, p.Node)
 			if verr != nil {
-				dav.WriteError(w, verr)
-				return
+				// A value that does not fit the property is 409.
+				failed = append(failed, dav.PropFailure{Name: p.Name, Status: http.StatusConflict})
+				continue
 			}
 			if p.Name == dav.DisplayName {
 				props.DisplayName = v
@@ -103,31 +108,36 @@ func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, t target, owner 
 			}
 		default:
 			if refusedOnCreate(p.Name) {
-				dav.WriteError(w, dav.Forbidden(dav.CannotModifyProtectedProperty))
-				return
+				// 403, and the server SHOULD name this precondition.
+				failed = append(failed, dav.PropFailure{Name: p.Name, Status: http.StatusForbidden,
+					Precondition: dav.CannotModifyProtectedProperty})
 			}
 			// Other properties are skipped.
 		}
 	}
-	if hasType {
-		ok := slices.Contains(cr.ResourceTypes, dav.Addressbook)
-		for _, rt := range cr.ResourceTypes {
-			if rt != dav.Addressbook && rt != dav.Collection {
-				ok = false
-			}
-		}
-		if !ok {
-			dav.WriteError(w, dav.Forbidden(dav.ValidResourceType))
+	if hasType && !bookType(cr.ResourceTypes) {
+		// RFC 5689 section 3.3, reported in the propstat as in section 3.5.
+		failed = append(failed, dav.PropFailure{Name: dav.ResourceType, Status: http.StatusForbidden,
+			Precondition: dav.ValidResourceType})
+	}
+	if len(failed) > 0 {
+		// MKCOL on something that exists stays a 405 whatever the body says.
+		if _, gerr := h.store.GetCollection(r.Context(), h.bookRef(owner, t.book)); gerr == nil {
+			h.mkcolExists(w, r, t)
 			return
 		}
+		if err := dav.WriteCreationFailure(w, r.Method, h.bookHref(t.user, t.book), cr.Props, failed); err != nil {
+			h.log.Warn("cannot write MKCOL response", "collection", t.book, "error", err)
+		}
+		return
 	}
 
 	_, err = h.store.CreateCollection(r.Context(), h.bookRef(owner, t.book), props)
+	if errors.Is(err, store.ErrExists) {
+		h.mkcolExists(w, r, t)
+		return
+	}
 	if err != nil {
-		if errors.Is(err, store.ErrExists) {
-			// MKCOL on something that exists: advertise what it does allow.
-			w.Header().Set("Allow", strings.Join(slices.DeleteFunc(allowed(t.kind), func(m string) bool { return m == "MKCOL" }), ", "))
-		}
 		h.fail(w, r, t, err)
 		return
 	}
@@ -135,9 +145,30 @@ func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, t target, owner 
 	w.WriteHeader(http.StatusCreated)
 }
 
-// proppatch sets or removes the display name and description. It is atomic:
-// if any property cannot be changed, none is, the offending properties get
-// 403 and the others 424.
+// bookType reports whether a resourcetype names an address book:
+// CR:addressbook, with or without DAV:collection, and nothing else.
+func bookType(types []xml.Name) bool {
+	ok := slices.Contains(types, dav.Addressbook)
+	for _, rt := range types {
+		if rt != dav.Addressbook && rt != dav.Collection {
+			ok = false
+		}
+	}
+	return ok
+}
+
+// mkcolExists answers MKCOL on a name that exists: 405, advertising what it
+// does allow.
+func (h *Handler) mkcolExists(w http.ResponseWriter, r *http.Request, t target) {
+	w.Header().Set("Allow", strings.Join(slices.DeleteFunc(allowed(t.kind), func(m string) bool { return m == "MKCOL" }), ", "))
+	h.fail(w, r, t, store.ErrExists)
+}
+
+// proppatch sets or removes the display name and description. It is atomic
+// (RFC 4918 section 9.2): if any property cannot be changed, none is. Each
+// refused property gets its own status and the others 424. Removing a
+// property the engine does not store is a no-op answered 200 (RFC 4918
+// section 14.23).
 func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, owner string) {
 	body, err := dav.ReadBody(w, r, dav.MaxXMLBytes)
 	if err != nil {
@@ -155,29 +186,41 @@ func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, ow
 		return
 	}
 
-	// A property named twice is applied last-wins and answered once.
+	// The update is atomic (RFC 4918 section 9.2): if any property cannot be
+	// changed, none is. A property named twice is applied last-wins and
+	// answered once. Each refused property has its own status (section
+	// 9.2.1): 403 with cannot-modify-protected-property for a protected one,
+	// 403 for one the engine does not store, 409 for a value that does not
+	// fit. RFC 6352 names no precondition for these values.
 	var upd store.PropsUpdate
-	var denied, dependent []dav.Prop
-	seenDenied := map[xml.Name]bool{}
-	seenOK := map[xml.Name]bool{}
+	var failed []dav.PropFailure
+	var changed []dav.Prop
+	seen := map[xml.Name]bool{}
 	for _, u := range updates {
-		bad := !settable(u.Name)
-		value := ""
-		if !bad && !u.Remove {
-			var verr *dav.Error
-			value, verr = textValue(u.Name, u.Node)
-			bad = verr != nil
+		if !seen[u.Name] {
+			seen[u.Name] = true
+			changed = append(changed, dav.EmptyProp(u.Name))
 		}
-		if bad {
-			if !seenDenied[u.Name] {
-				seenDenied[u.Name] = true
-				denied = append(denied, dav.EmptyProp(u.Name))
+		if !settable(u.Name) {
+			protected := refusedOnCreate(u.Name)
+			if u.Remove && !protected {
+				// Removing a property that does not exist is not an error.
+				continue
 			}
+			f := dav.PropFailure{Name: u.Name, Status: http.StatusForbidden}
+			if protected {
+				f.Precondition = dav.CannotModifyProtectedProperty
+			}
+			failed = append(failed, f)
 			continue
 		}
-		if !seenOK[u.Name] {
-			seenOK[u.Name] = true
-			dependent = append(dependent, dav.EmptyProp(u.Name))
+		value := ""
+		if !u.Remove {
+			var verr *dav.Error
+			if value, verr = textValue(u.Name, u.Node); verr != nil {
+				failed = append(failed, dav.PropFailure{Name: u.Name, Status: http.StatusConflict})
+				continue
+			}
 		}
 		if u.Name == dav.DisplayName {
 			upd.DisplayName = &value
@@ -185,21 +228,20 @@ func (h *Handler) proppatch(w http.ResponseWriter, r *http.Request, t target, ow
 			upd.Description = &value
 		}
 	}
-	// A property that was refused in any of its occurrences is not "dependent".
-	dependent = slices.DeleteFunc(dependent, func(p dav.Prop) bool { return seenDenied[p.Name] })
 
 	var stats []dav.Propstat
-	if len(denied) == 0 {
-		if _, err := h.store.UpdateCollection(r.Context(), ref, upd); err != nil {
-			h.fail(w, r, t, err)
-			return
+	if len(failed) == 0 {
+		// Removing only properties that do not exist changes nothing, and
+		// the change tag stays.
+		if upd != (store.PropsUpdate{}) {
+			if _, err := h.store.UpdateCollection(r.Context(), ref, upd); err != nil {
+				h.fail(w, r, t, err)
+				return
+			}
 		}
-		stats = []dav.Propstat{{Status: http.StatusOK, Props: dependent}}
+		stats = []dav.Propstat{{Status: http.StatusOK, Props: changed}}
 	} else {
-		stats = []dav.Propstat{{Status: http.StatusForbidden, Props: denied}}
-		if len(dependent) > 0 {
-			stats = append(stats, dav.Propstat{Status: http.StatusFailedDependency, Props: dependent})
-		}
+		stats = dav.FailurePropstats(updates, failed)
 	}
 	resp := dav.Response{Href: h.bookHref(t.user, t.book), Propstats: stats}
 	if err := dav.WriteMultiStatus(w, slices.Values([]dav.Response{resp}), ""); err != nil {

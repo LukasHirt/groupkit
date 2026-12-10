@@ -18,9 +18,9 @@ import (
 	"github.com/LukasHirt/groupkit/internal/contentline"
 )
 
-// ErrRecurrence reports a VEVENT whose recurrence cannot be expanded: a
-// malformed RRULE, RDATE, EXDATE or RECURRENCE-ID, a missing DTSTART, or a
-// rule beyond the limits below.
+// ErrRecurrence reports a VEVENT or VTODO whose recurrence cannot be
+// expanded: a malformed RRULE, RDATE, EXDATE, RECURRENCE-ID, DTSTART, DUE
+// or DURATION, a VEVENT without DTSTART, or a rule beyond the limits below.
 var ErrRecurrence = errors.New("ical: invalid recurrence")
 
 // Limits on what one calendar object may ask for. Its recurrence comes from
@@ -151,7 +151,7 @@ type Occurrence struct {
 // nil; floating times and dates use floating, UTC when nil. Occurrences
 // only reads c and res, so concurrent calls are safe.
 func (c *Calendar) Occurrences(res *Resolver, floating *time.Location, win Range) ([]Occurrence, error) {
-	insts, err := c.instances(res, floating, win)
+	insts, err := c.instances(res, floating, win, "VEVENT")
 	if err != nil || len(insts) == 0 {
 		return nil, err
 	}
@@ -171,6 +171,12 @@ type instance struct {
 	// times are moved as RFC 5545, section 3.8.4.4, says.
 	override *Component
 	ranged   bool
+	// row is the row of the VTODO table of RFC 4791, section 9.9, the
+	// instance is tested by, rowEvent for a VEVENT. created and completed
+	// are the instants of CREATED and COMPLETED, read for the rows without
+	// DTSTART and DUE.
+	row                todoRow
+	created, completed time.Time
 }
 
 // rangeOverride is an override whose RECURRENCE-ID has RANGE=THISANDFUTURE
@@ -191,9 +197,10 @@ type rangeOverride struct {
 	// startDate whether its DTSTART is a DATE.
 	length    length
 	startDate bool
+	row       todoRow
 }
 
-// overrideSet is what the components of a recurring VEVENT say: the master,
+// overrideSet is what the components of a recurring VEVENT or VTODO say: the master,
 // the first override of each instance, and the THISANDFUTURE ones among
 // them sorted by RECURRENCE-ID.
 type overrideSet struct {
@@ -215,12 +222,12 @@ func isThisAndFuture(c *Component) bool {
 	return len(r) > 0 && upperASCII(strings.TrimSpace(r[0])) == "THISANDFUTURE"
 }
 
-// readOverrides reads the VEVENTs of c into an overrideSet. A second
-// override of the same instance is ignored; past maxOccurrences overrides
-// the rest are.
+// readOverrides reads the components of c that x expands into an
+// overrideSet. A second override of the same instance is ignored; past
+// maxOccurrences overrides the rest are.
 func (x expansion) readOverrides(c *Calendar) (overrideSet, error) {
 	set := overrideSet{replaced: map[int64]bool{}}
-	for _, ev := range c.Comps("VEVENT") {
+	for _, ev := range c.Comps(x.name()) {
 		if ev.Prop("RECURRENCE-ID") == nil {
 			if set.master == nil {
 				set.master = ev
@@ -236,7 +243,7 @@ func (x expansion) readOverrides(c *Calendar) (overrideSet, error) {
 		}
 		if key := o.RecurrenceID.Unix(); !set.replaced[key] {
 			set.replaced[key] = true
-			set.overrides = append(set.overrides, instance{Occurrence: o, override: ev})
+			set.overrides = append(set.overrides, instance{Occurrence: o, override: ev, row: rowOf(ev)})
 			if isThisAndFuture(ev) {
 				r, err := x.rangeOverride(ev, o)
 				if err != nil {
@@ -279,7 +286,7 @@ func (x expansion) rangeOverride(ev *Component, o Occurrence) (rangeOverride, er
 	from, to := rid.Wall, x.wallIn(rid, o.Start)
 	days := int(civilDay(to) - civilDay(from))
 	return rangeOverride{comp: ev, rid: o.RecurrenceID, ridValue: rid, days: days,
-		exact: to.Sub(from.AddDate(0, 0, days)), length: l, startDate: start.Date}, nil
+		exact: to.Sub(from.AddDate(0, 0, days)), length: l, startDate: start.Date, row: rowOf(ev)}, nil
 }
 
 // civilDay numbers the calendar day of a wall time labelled UTC.
@@ -346,13 +353,13 @@ func (s overrideSet) widen(win Range) Range {
 	return win
 }
 
-// instances does the work of Occurrences and also says which override each
-// occurrence comes from, for Expand.
-func (c *Calendar) instances(res *Resolver, floating *time.Location, win Range) ([]instance, error) {
+// instances does the work of OccurrencesOf for comp, VEVENT or VTODO, and
+// also says which override each occurrence comes from, for Expand.
+func (c *Calendar) instances(res *Resolver, floating *time.Location, win Range, comp string) ([]instance, error) {
 	if res == nil {
 		res = NewResolver(c)
 	}
-	x := expansion{res: res, floating: floating}
+	x := expansion{res: res, floating: floating, comp: comp}
 	set, err := x.readOverrides(c)
 	if err != nil {
 		return nil, err
@@ -363,8 +370,7 @@ func (c *Calendar) instances(res *Resolver, floating *time.Location, win Range) 
 		if err != nil {
 			return nil, err
 		}
-		for _, o := range occs {
-			in := instance{Occurrence: o}
+		for _, in := range occs {
 			// RFC 5545, section 3.8.4.4: "When the given recurrence
 			// instance is rescheduled, all subsequent instances are also
 			// rescheduled by the same time difference" and "if the
@@ -372,14 +378,14 @@ func (c *Calendar) instances(res *Resolver, floating *time.Location, win Range) 
 			// all subsequence instances are also modified to have this
 			// same duration." See rangeOverride for how the difference
 			// is measured.
-			if g := set.governing(o.RecurrenceID); g != nil && !o.RecurrenceID.IsZero() {
-				in.Start, in.End = x.moved(g, o.RecurrenceID)
-				in.Override, in.override, in.ranged = true, g.comp, true
+			if g := set.governing(in.RecurrenceID); g != nil && !in.RecurrenceID.IsZero() {
+				in.Start, in.End = x.moved(g, in.RecurrenceID)
+				in.Override, in.override, in.ranged, in.row = true, g.comp, true, g.row
 			}
 			out = append(out, in)
 		}
 	}
-	out = slices.DeleteFunc(out, func(in instance) bool { return !overlaps(in.Occurrence, win.Start, win.End) })
+	out = slices.DeleteFunc(out, func(in instance) bool { return !in.overlapsIn(win.Start, win.End) })
 	slices.SortStableFunc(out, func(a, b instance) int { return a.Start.Compare(b.Start) })
 	return out, nil
 }
@@ -417,25 +423,35 @@ func overlaps(o Occurrence, lo, hi time.Time) bool {
 type expansion struct {
 	res      *Resolver
 	floating *time.Location
+	// comp is the component expanded, VEVENT or VTODO; empty means VEVENT.
+	comp string
 	// first stops the expansion of the master at its first occurrence that
 	// counts, for callers that only ask whether there is one.
 	first bool
 }
 
-// occursIn reports whether any occurrence of the calendar's VEVENT overlaps
-// win. It follows the rules of Occurrences but stops at the first
-// occurrence that does, so the cost of a hit does not depend on how many
+// name returns the component x expands.
+func (x expansion) name() string {
+	if x.comp == "" {
+		return "VEVENT"
+	}
+	return x.comp
+}
+
+// occursIn reports whether any occurrence of the calendar's comp, VEVENT or
+// VTODO, overlaps win. It follows the rules of OccurrencesOf but stops at
+// the first occurrence that does, so the cost of a hit does not depend on how many
 // occurrences the window holds: overrides are tested first, then DTSTART
 // and the RDATEs, then the rule is walked only up to its first instance
 // that overlaps the window and is neither excluded nor replaced.
-func (c *Calendar) occursIn(res *Resolver, floating *time.Location, win Range) (bool, error) {
+func (c *Calendar) occursIn(res *Resolver, floating *time.Location, win Range, comp string) (bool, error) {
 	if res == nil {
 		res = NewResolver(c)
 	}
-	x := expansion{res: res, floating: floating, first: true}
+	x := expansion{res: res, floating: floating, first: true, comp: comp}
 	var master *Component
 	var overrides []*Component
-	for _, ev := range c.Comps("VEVENT") {
+	for _, ev := range c.Comps(comp) {
 		if ev.Prop("RECURRENCE-ID") != nil {
 			overrides = append(overrides, ev)
 		} else if master == nil {
@@ -445,7 +461,7 @@ func (c *Calendar) occursIn(res *Resolver, floating *time.Location, win Range) (
 	// A THISANDFUTURE override moves later instances, so the first-hit walk
 	// below, which tests instances at their original times, does not apply.
 	if slices.ContainsFunc(overrides, isThisAndFuture) {
-		insts, err := c.instances(res, floating, win)
+		insts, err := c.instances(res, floating, win, comp)
 		return len(insts) > 0, err
 	}
 	// A master that cannot be read makes the whole recurrence unexpandable,
@@ -471,7 +487,7 @@ func (c *Calendar) occursIn(res *Resolver, floating *time.Location, win Range) (
 		// Occurrences: it neither replaces nor matches.
 		if key := o.RecurrenceID.Unix(); !replaced[key] {
 			replaced[key] = true
-			hit = hit || overlaps(o, win.Start, win.End)
+			hit = hit || instance{Occurrence: o, row: rowOf(ev)}.overlapsIn(win.Start, win.End)
 		}
 	}
 	if hit || master == nil {
@@ -492,7 +508,12 @@ type length struct {
 	exact time.Duration
 }
 
+// length reads how long c lasts from start: DTEND or DURATION for a
+// VEVENT, DUE or DURATION for a VTODO.
 func (x expansion) length(c *Component, start Value) (length, error) {
+	if isTodo(c) {
+		return x.todoLength(c, start)
+	}
 	if p := c.Prop("DTEND"); p != nil {
 		end, err := ParseDateTime(p.Value, p.Params)
 		if err != nil {
@@ -506,24 +527,51 @@ func (x expansion) length(c *Component, start Value) (length, error) {
 		return length{exact: max(0, x.instant(end).Sub(x.instant(start)))}, nil
 	}
 	if p := c.Prop("DURATION"); p != nil {
-		d, err := ParseDuration(p.Value)
-		if err != nil {
-			return length{}, recurErr("DURATION: %w", err)
-		}
-		if d <= 0 {
-			return length{}, nil
-		}
-		// RFC 5545, section 3.3.6: weeks and days are nominal, "The
-		// duration of a week or a day depends on its position in the
-		// calendar", while hours, minutes and seconds are exact, and "the
-		// number of days MUST be added first".
-		days := nominalDays(p.Value)
-		return length{days: days, exact: d - time.Duration(days)*24*time.Hour}, nil
+		return durationLength(p)
 	}
 	if start.Date {
 		return length{days: 1}, nil
 	}
 	return length{}, nil
+}
+
+// todoLength reads how long a VTODO lasts from start: to DUE, else for its
+// DURATION, else not at all. A VTODO has no default length; a DATE start
+// is an instant, unlike an all-day VEVENT. DUE comes first, as in rowOf; a
+// DUE before start is read as start.
+func (x expansion) todoLength(c *Component, start Value) (length, error) {
+	if p := c.Prop("DUE"); p != nil {
+		due, err := ParseDateTime(p.Value, p.Params)
+		if err != nil {
+			return length{}, recurErr("DUE: %w", err)
+		}
+		if start.Date && due.Date {
+			return length{days: max(0, int((due.Wall.Unix()-start.Wall.Unix())/86400))}, nil
+		}
+		return length{exact: max(0, x.instant(due).Sub(x.instant(start)))}, nil
+	}
+	if p := c.Prop("DURATION"); p != nil {
+		return durationLength(p)
+	}
+	return length{}, nil
+}
+
+// durationLength reads a DURATION property as a length. A duration that is
+// not positive is none.
+func durationLength(p *Property) (length, error) {
+	d, err := ParseDuration(p.Value)
+	if err != nil {
+		return length{}, recurErr("DURATION: %w", err)
+	}
+	if d <= 0 {
+		return length{}, nil
+	}
+	// RFC 5545, section 3.3.6: weeks and days are nominal, "The duration
+	// of a week or a day depends on its position in the calendar", while
+	// hours, minutes and seconds are exact, and "the number of days MUST be
+	// added first".
+	days := nominalDays(p.Value)
+	return length{days: days, exact: d - time.Duration(days)*24*time.Hour}, nil
 }
 
 // end returns the end of an occurrence that starts at v, whose instant is
@@ -580,20 +628,43 @@ func (x expansion) override(c *Component) (Occurrence, error) {
 }
 
 // masterSet is a master component read and checked, ready to be expanded.
+// row is its row of the VTODO table, rowEvent for a VEVENT; a VTODO master
+// without DTSTART and DUE has no start and only created and completed.
 type masterSet struct {
-	start    Value
-	length   length
-	rule     *rrule.ROption
-	rdates   []Value
-	excluded map[int64]bool
+	start              Value
+	length             length
+	rule               *rrule.ROption
+	rdates             []Value
+	excluded           map[int64]bool
+	row                todoRow
+	created, completed time.Time
 }
 
 // readMaster reads DTSTART, the length, the first RRULE, the RDATEs and the
 // EXDATEs of the master, and fails on any that is not valid.
+//
+// A VTODO without DTSTART does not recur: RFC 5545, section 3.8.2.4,
+// requires DTSTART in "all types of recurring calendar components that
+// specify the "RRULE" property", and by section 3.8.5.3 "The "DTSTART"
+// property defines the first instance in the recurrence set", which the
+// RDATEs and EXDATEs belong to as well. It is one instance
+// at DUE, or, without DUE, has no time and is read by untimedMaster.
 func (x expansion) readMaster(c *Component) (masterSet, error) {
+	row := rowOf(c)
 	p := c.Prop("DTSTART")
-	if p == nil {
+	switch {
+	case p != nil:
+	case row == rowEvent:
 		return masterSet{}, recurErr("VEVENT without DTSTART")
+	case row == rowDue:
+		d := c.Prop("DUE")
+		due, err := ParseDateTime(d.Value, d.Params)
+		if err != nil {
+			return masterSet{}, recurErr("DUE: %w", err)
+		}
+		return masterSet{start: due, row: row}, nil
+	default:
+		return x.untimedMaster(c, row)
 	}
 	start, err := ParseDateTime(p.Value, p.Params)
 	if err != nil {
@@ -622,12 +693,12 @@ func (x expansion) readMaster(c *Component) (masterSet, error) {
 	for _, v := range exVals {
 		excluded[x.instant(v).Unix()] = true
 	}
-	return masterSet{start: start, length: l, rule: rule, rdates: rdates, excluded: excluded}, nil
+	return masterSet{start: start, length: l, rule: rule, rdates: rdates, excluded: excluded, row: row}, nil
 }
 
 // master expands the master component and returns its occurrences that
 // overlap win, leaving out those in replaced.
-func (x expansion) master(c *Component, win Range, replaced map[int64]bool) ([]Occurrence, error) {
+func (x expansion) master(c *Component, win Range, replaced map[int64]bool) ([]instance, error) {
 	set, err := x.readMaster(c)
 	if err != nil {
 		return nil, err
@@ -635,8 +706,16 @@ func (x expansion) master(c *Component, win Range, replaced map[int64]bool) ([]O
 	return x.expandMaster(set, win, replaced)
 }
 
-func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]bool) ([]Occurrence, error) {
-	start, l, rule, rdates, excluded := set.start, set.length, set.rule, set.rdates, set.excluded
+func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]bool) ([]instance, error) {
+	if set.row.untimed() {
+		// No time of its own: COMPLETED and CREATED decide.
+		in := instance{row: set.row, created: set.created, completed: set.completed}
+		if in.overlapsIn(win.Start, win.End) {
+			return []instance{in}, nil
+		}
+		return nil, nil
+	}
+	start, l, rule, rdates, excluded, row := set.start, set.length, set.rule, set.rdates, set.excluded, set.row
 	anchor := x.instant(start)
 	lo, hi := expansionRange(win, anchor)
 	cands := append([]Value{start}, rdates...)
@@ -648,9 +727,9 @@ func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]boo
 			if key := s.Unix(); excluded[key] || replaced[key] {
 				continue
 			}
-			o := Occurrence{Start: s, End: x.end(l, v, s), RecurrenceID: s}
-			if s.Before(hi) && overlaps(o, win.Start, win.End) {
-				return []Occurrence{o}, nil
+			in := instance{Occurrence: Occurrence{Start: s, End: x.end(l, v, s), RecurrenceID: s}, row: row}
+			if inHorizon(s, hi, row) && in.overlapsIn(win.Start, win.End) {
+				return []instance{in}, nil
 			}
 		}
 	}
@@ -673,7 +752,8 @@ func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]boo
 			v := start
 			v.Wall = w
 			s := x.instant(v)
-			return s.Before(hi) && overlaps(Occurrence{Start: s, End: x.end(l, v, s)}, win.Start, win.End)
+			in := instance{Occurrence: Occurrence{Start: s, End: x.end(l, v, s)}, row: row}
+			return inHorizon(s, hi, row) && in.overlapsIn(win.Start, win.End)
 		}
 		// Excluded and replaced instances count against the cap like any
 		// other, as in the full expansion, but only a reported one ends a
@@ -700,7 +780,7 @@ func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]boo
 
 	recurring := rule != nil || len(rdates) > 0
 	seen := make(map[int64]bool, len(cands))
-	var out []Occurrence
+	var out []instance
 	for _, v := range cands {
 		s := x.instant(v)
 		key := s.Unix()
@@ -708,12 +788,12 @@ func (x expansion) expandMaster(set masterSet, win Range, replaced map[int64]boo
 			continue
 		}
 		seen[key] = true
-		o := Occurrence{Start: s, End: x.end(l, v, s)}
+		in := instance{Occurrence: Occurrence{Start: s, End: x.end(l, v, s)}, row: row}
 		if recurring {
-			o.RecurrenceID = s
+			in.RecurrenceID = s
 		}
-		if s.Before(hi) && overlaps(o, win.Start, win.End) {
-			out = append(out, o)
+		if inHorizon(s, hi, row) && in.overlapsIn(win.Start, win.End) {
+			out = append(out, in)
 		}
 	}
 	return out, nil

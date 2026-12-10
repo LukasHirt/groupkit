@@ -107,9 +107,10 @@ func (h *Handler) putObject(w http.ResponseWriter, r *http.Request, t target, ow
 		dav.WriteErr(w, err)
 		return
 	}
-	// Only VEVENT objects are accepted, whatever component set the calendar
-	// reports.
-	info, err := ical.Validate(body, []string{"VEVENT"})
+	// The object must hold a component the calendar advertises (RFC 4791
+	// section 5.3.2.1, CALDAV:supported-calendar-component). The list is
+	// never empty, so Validate does not fall back to its VEVENT default.
+	info, err := ical.Validate(body, advertisedComponents(c.Props.Components))
 	switch {
 	case errors.Is(err, ical.ErrUnsupportedComponent):
 		dav.WriteError(w, dav.Forbidden(dav.SupportedCalendarComponent))
