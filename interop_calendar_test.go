@@ -215,7 +215,7 @@ func TestInteropCalendarReadWrite(t *testing.T) {
 	}
 	etags := map[string]string{}
 	for p, data := range events {
-		co, err := c.PutCalendarObject(ctx, p, decodeCal(t, data))
+		co, err := c.PutCalendarObject(ctx, p, decodeCal(t, data), nil)
 		if err != nil {
 			t.Fatalf("PutCalendarObject %s: %v", p, err)
 		}
@@ -312,7 +312,7 @@ func TestInteropCalendarReadWrite(t *testing.T) {
 	}
 
 	// Replace one: a new ETag and the new data.
-	co, err = c.PutCalendarObject(ctx, work+"lunch.ics", decodeCal(t, utcEvent("lunch-1", "20260501T130000Z", "Late lunch")))
+	co, err = c.PutCalendarObject(ctx, work+"lunch.ics", decodeCal(t, utcEvent("lunch-1", "20260501T130000Z", "Late lunch")), nil)
 	if err != nil {
 		t.Fatalf("PutCalendarObject replace: %v", err)
 	}
@@ -324,12 +324,12 @@ func TestInteropCalendarReadWrite(t *testing.T) {
 	}
 
 	// The same UID under another name is refused.
-	if _, err := c.PutCalendarObject(ctx, work+"copy.ics", decodeCal(t, weeklyEvent)); err == nil {
+	if _, err := c.PutCalendarObject(ctx, work+"copy.ics", decodeCal(t, weeklyEvent), nil); err == nil {
 		t.Error("a second object with the same UID was accepted")
 	}
 
 	// Remove one; it is gone and no query finds it.
-	if err := c.RemoveAll(ctx, work+"weekly.ics"); err != nil {
+	if err := c.RemoveAll(ctx, work+"weekly.ics", nil); err != nil {
 		t.Fatalf("RemoveAll: %v", err)
 	}
 	if _, err := c.GetCalendarObject(ctx, work+"weekly.ics"); err == nil {
@@ -356,7 +356,7 @@ func TestInteropCalendarReadWrite(t *testing.T) {
 	}
 
 	// Removing the whole calendar.
-	if err := c.RemoveAll(ctx, work); err != nil {
+	if err := c.RemoveAll(ctx, work, nil); err != nil {
 		t.Fatalf("RemoveAll calendar: %v", err)
 	}
 	if _, cals := discoverCalendars(t, ctx, c); len(cals) != 0 {
@@ -437,7 +437,7 @@ func TestInteropCalendarSync(t *testing.T) {
 	mkcalendar(t, ts, work, "alice", "Work")
 
 	for _, n := range []string{"a", "b", "c"} {
-		if _, err := c.PutCalendarObject(ctx, work+n+".ics", decodeCal(t, utcEvent("uid-"+n, "20260601T100000Z", n))); err != nil {
+		if _, err := c.PutCalendarObject(ctx, work+n+".ics", decodeCal(t, utcEvent("uid-"+n, "20260601T100000Z", n)), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -456,13 +456,13 @@ func TestInteropCalendarSync(t *testing.T) {
 		t.Errorf("unchanged sync = %+v", same)
 	}
 
-	if _, err := c.PutCalendarObject(ctx, work+"d.ics", decodeCal(t, utcEvent("uid-d", "20260601T100000Z", "d"))); err != nil {
+	if _, err := c.PutCalendarObject(ctx, work+"d.ics", decodeCal(t, utcEvent("uid-d", "20260601T100000Z", "d")), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.PutCalendarObject(ctx, work+"a.ics", decodeCal(t, utcEvent("uid-a", "20260601T110000Z", "A"))); err != nil {
+	if _, err := c.PutCalendarObject(ctx, work+"a.ics", decodeCal(t, utcEvent("uid-a", "20260601T110000Z", "A")), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveAll(ctx, work+"b.ics"); err != nil {
+	if err := c.RemoveAll(ctx, work+"b.ics", nil); err != nil {
 		t.Fatal(err)
 	}
 	_, next := calSync(t, ts, work, first.token)

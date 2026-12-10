@@ -51,11 +51,11 @@ func TestCalendarSurvivesRestart(t *testing.T) {
 		"zoned.ics":  zonedEvent,
 		"gone.ics":   utcEvent("gone-1", "20260330T070000Z", "Gone"),
 	} {
-		if _, err := c.PutCalendarObject(ctx, personalHref+name, decodeCal(t, data)); err != nil {
+		if _, err := c.PutCalendarObject(ctx, personalHref+name, decodeCal(t, data), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := c.RemoveAll(ctx, personalHref+"gone.ics"); err != nil {
+	if err := c.RemoveAll(ctx, personalHref+"gone.ics", nil); err != nil {
 		t.Fatal(err)
 	}
 	march := func() []string {
@@ -97,10 +97,10 @@ func TestCalendarSurvivesRestart(t *testing.T) {
 		t.Errorf("sync after restart = %d %+v, token before %q", code, same, sync1.token)
 	}
 	// Changes after the restart are all it reports.
-	if _, err := c.PutCalendarObject(ctx, personalHref+"new.ics", decodeCal(t, utcEvent("new-1", "20260330T070000Z", "New"))); err != nil {
+	if _, err := c.PutCalendarObject(ctx, personalHref+"new.ics", decodeCal(t, utcEvent("new-1", "20260330T070000Z", "New")), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveAll(ctx, personalHref+"zoned.ics"); err != nil {
+	if err := c.RemoveAll(ctx, personalHref+"zoned.ics", nil); err != nil {
 		t.Fatal(err)
 	}
 	_, next := calSync(t, ts, personalHref, sync1.token)
@@ -138,7 +138,7 @@ func TestOneBadCalendarObjectDoesNotBreakAnything(t *testing.T) {
 
 	good := []string{personalHref + "one.ics", personalHref + "two.ics"}
 	for i, p := range good {
-		if _, err := c.PutCalendarObject(ctx, p, decodeCal(t, utcEvent("good-"+string(rune('a'+i)), "20260601T100000Z", "Good-looking"))); err != nil {
+		if _, err := c.PutCalendarObject(ctx, p, decodeCal(t, utcEvent("good-"+string(rune('a'+i)), "20260601T100000Z", "Good-looking")), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
