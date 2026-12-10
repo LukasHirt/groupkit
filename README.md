@@ -6,6 +6,13 @@ SPDX-License-Identifier: Apache-2.0
 
 # groupkit
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/LukasHirt/groupkit.svg)](https://pkg.go.dev/github.com/LukasHirt/groupkit)
+[![CI](https://github.com/LukasHirt/groupkit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/LukasHirt/groupkit/actions/workflows/ci.yml)
+[![DAVx5](https://github.com/LukasHirt/groupkit/actions/workflows/davx5.yml/badge.svg?branch=main)](https://github.com/LukasHirt/groupkit/actions/workflows/davx5.yml)
+[![Release](https://img.shields.io/github/v/release/LukasHirt/groupkit)](https://github.com/LukasHirt/groupkit/releases)
+[![License](https://img.shields.io/github/license/LukasHirt/groupkit)](LICENSE)
+[![REUSE status](https://api.reuse.software/badge/github.com/LukasHirt/groupkit)](https://api.reuse.software/info/github.com/LukasHirt/groupkit)
+
 groupkit is a Go library that serves calendars and contacts over CalDAV and
 CardDAV. You give it a store, a URL prefix and two functions that
 say who is asking, and it returns HTTP handlers for your own program to mount.
