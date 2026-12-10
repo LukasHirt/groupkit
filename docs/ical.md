@@ -25,10 +25,25 @@ resource (RFC 4791, section 4.1) and returns its UID and component type.
 |---|---|
 | The data is one `BEGIN:VCALENDAR` ... `END:VCALENDAR` block whose BEGIN and END lines nest, with no empty component name and no VCALENDAR inside it | `ErrInvalid` |
 | `VERSION:2.0` (surrounding white space ignored) and a `PRODID`, which may be empty | `ErrInvalid` |
-| No `METHOD` | `ErrInvalid` |
-| At least one component besides VTIMEZONE, and all of those of one type | `ErrInvalid` |
+| No `METHOD` | `ErrInvalid` and `ErrRestriction` |
+| At least one component besides VTIMEZONE, and all of those of one type | `ErrInvalid`, and for mixed types also `ErrRestriction` |
 | That type is in `allowed`; an empty or nil list means VEVENT only | `ErrUnsupportedComponent` |
-| Every one of those components has the same UID, and none is empty | `ErrUID` |
+| Every one of those components has the same UID, and none is empty | `ErrUID`, and for differing UIDs also `ErrRestriction` |
+| Every VEVENT, master and override alike, has a non-empty `DTSTART`. Other types, such as VTODO, are not checked | `ErrMissingStart`, which also wraps `ErrInvalid` |
+
+<!-- claim: TestValidateRequiresEventStart -->
+<!-- claim: TestValidateRestrictionMarker -->
+`ErrRestriction` marks data that breaks an RFC 4791 section 4.1 restriction,
+and the server answers it with `valid-calendar-object-resource`. The data may
+have other faults too. An error without it is an RFC 5545 problem, and the
+server answers `valid-calendar-data`. The `ErrMissingStart` message says
+whether the master or an override, by its RECURRENCE-ID, lacks the `DTSTART`.
+
+RFC 5545, section 3.6.1, makes `DTSTART` required in a VEVENT unless the object
+specifies `METHOD`, and RFC 4791, section 4.1, forbids `METHOD` in a stored
+object, so a stored event always needs a start. `Validate` is for writes. It
+changes only what a `PUT` accepts: the package reads and queries an object
+without it, so an event stored without a `DTSTART` is still served.
 
 Lines are parsed with a limit of 100,000 physical lines and 16 MiB per
 unfolded line. The caller has to bound the size of the whole object.
@@ -76,7 +91,7 @@ into those objects, in the order the UIDs first appear in the file. Each
   METHOD, which a stored object must not carry.
 - A component without a UID becomes an object of its own, with an empty
   UID. `Validate` refuses such an object, and so does one that mixes
-  component types under one UID.
+  component types under one UID or has a VEVENT without a `DTSTART`.
 - Objects share no memory, so one can be changed without touching another.
 
 `Split` checks the structure as `Parse` does and returns `ErrInvalid` for

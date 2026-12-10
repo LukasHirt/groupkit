@@ -66,10 +66,10 @@ func wrap(body string) string {
 
 func TestValidateOK(t *testing.T) {
 	cases := map[string]string{
-		"event": wrap("BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"),
-		"override": wrap("BEGIN:VEVENT\r\nUID:u1\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n" +
-			"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260102T100000Z\r\nEND:VEVENT\r\n"),
-		"with timezone": wrap("BEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"),
+		"event": wrap("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"),
+		"override": wrap("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260102T100000Z\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"),
+		"with timezone": wrap("BEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"),
 	}
 	for name, in := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -85,7 +85,7 @@ func TestValidateOK(t *testing.T) {
 }
 
 func TestValidateErrors(t *testing.T) {
-	ev := "BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"
+	ev := "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"
 	hdr := "BEGIN:VCALENDAR\r\n"
 	cases := []struct {
 		name string
@@ -123,8 +123,74 @@ func TestValidateErrors(t *testing.T) {
 	}
 }
 
+func TestValidateRequiresEventStart(t *testing.T) {
+	master := "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n"
+	cases := []struct {
+		name string
+		in   string
+		want error
+	}{
+		{"master without start", wrap("BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"), ErrMissingStart},
+		{"empty start", wrap("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:\r\nEND:VEVENT\r\n"), ErrMissingStart},
+		{"override without start", wrap(master +
+			"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260103T100000Z\r\nEND:VEVENT\r\n"), ErrMissingStart},
+		{"master missing, override has start", wrap("BEGIN:VEVENT\r\nUID:u1\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260103T100000Z\r\nDTSTART:20260103T110000Z\r\nEND:VEVENT\r\n"), ErrMissingStart},
+		{"lower case name", "begin:vcalendar\r\nversion:2.0\r\nprodid:x\r\nbegin:vevent\r\nuid:u1\r\nend:vevent\r\nend:vcalendar\r\n", ErrMissingStart},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Validate([]byte(c.in), []string{"VEVENT"})
+			if !errors.Is(err, c.want) || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("err = %v, want %v and ErrInvalid", err, c.want)
+			}
+			if want := c.name == "override without start"; want != strings.Contains(err.Error(), "override 20260103T100000Z") {
+				t.Errorf("err = %v does not name the right component", err)
+			}
+		})
+	}
+
+	ok := wrap(master +
+		"BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260103T100000Z\r\nDTSTART:20260103T110000Z\r\nEND:VEVENT\r\n")
+	if _, err := Validate([]byte(ok), []string{"VEVENT"}); err != nil {
+		t.Fatalf("event with starts: %v", err)
+	}
+	// A task may have no start; only events need one.
+	todo := wrap("BEGIN:VTODO\r\nUID:u1\r\nEND:VTODO\r\n")
+	info, err := Validate([]byte(todo), []string{"VEVENT", "VTODO"})
+	if err != nil || info.Component != "VTODO" {
+		t.Fatalf("VTODO without start: info = %+v, err = %v", info, err)
+	}
+}
+
+func TestValidateRestrictionMarker(t *testing.T) {
+	ev := "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"
+	hdr := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\n"
+	restricted := map[string]string{
+		"method":       hdr + "METHOD:REQUEST\r\n" + ev + "END:VCALENDAR\r\n",
+		"mixed types":  wrap(ev + "BEGIN:VTODO\r\nUID:u1\r\nEND:VTODO\r\n"),
+		"several uids": wrap(ev + "BEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"),
+	}
+	for name, in := range restricted {
+		if _, err := Validate([]byte(in), []string{"VEVENT"}); !errors.Is(err, ErrRestriction) {
+			t.Errorf("%s: err = %v, want ErrRestriction", name, err)
+		}
+	}
+	plain := map[string]string{
+		"no uid":    wrap("BEGIN:VEVENT\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"),
+		"no start":  wrap("BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"),
+		"no prodid": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + ev + "END:VCALENDAR\r\n",
+		"garbage":   "hello",
+	}
+	for name, in := range plain {
+		if _, err := Validate([]byte(in), []string{"VEVENT"}); err == nil || errors.Is(err, ErrRestriction) {
+			t.Errorf("%s: err = %v, want an error without ErrRestriction", name, err)
+		}
+	}
+}
+
 func TestValidateTrailingBlankLines(t *testing.T) {
-	in := wrap("BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n") + "\r\n\r\n"
+	in := wrap("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n") + "\r\n\r\n"
 	if _, err := Validate([]byte(in), []string{"VEVENT"}); err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +258,7 @@ func TestParseComponentNames(t *testing.T) {
 }
 
 func TestParseLowerCaseNames(t *testing.T) {
-	in := "begin:vcalendar\r\nversion:2.0\r\nprodid:x\r\nbegin:vevent\r\nuid:u1\r\n" +
+	in := "begin:vcalendar\r\nversion:2.0\r\nprodid:x\r\nbegin:vevent\r\nuid:u1\r\ndtstart:20260102T100000Z\r\n" +
 		"begin:valarm\r\nend:VALARM\r\nEnd:vEvent\r\nend:vcalendar\r\n"
 	info, err := Validate([]byte(in), []string{"VEVENT"})
 	if err != nil {
@@ -230,7 +296,7 @@ func TestParseDeepNesting(t *testing.T) {
 }
 
 func TestValidateHeader(t *testing.T) {
-	ev := "BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n"
+	ev := "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"
 	cal := func(hdr string) []byte {
 		return []byte("BEGIN:VCALENDAR\r\n" + hdr + ev + "END:VCALENDAR\r\n")
 	}
@@ -266,7 +332,7 @@ func TestTextEdgeCases(t *testing.T) {
 }
 
 func TestValidateDefaultsToVEVENT(t *testing.T) {
-	event := wrap("BEGIN:VEVENT\r\nUID:u1\r\nEND:VEVENT\r\n")
+	event := wrap("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n")
 	todo := wrap("BEGIN:VTODO\r\nUID:u1\r\nEND:VTODO\r\n")
 	for name, allowed := range map[string][]string{"nil": nil, "empty": {}} {
 		if _, err := Validate([]byte(event), allowed); err != nil {

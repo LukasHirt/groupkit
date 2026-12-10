@@ -24,6 +24,15 @@ type Info struct {
 // component besides VTIMEZONE. All of those components must be of one type
 // that appears in allowed, and must carry the same UID, as a recurring master
 // and its overrides do. An empty allowed list means VEVENT only.
+//
+// Every VEVENT, a recurring master and each override alike, must also carry a
+// non-empty DTSTART, and Validate returns ErrMissingStart, which wraps
+// ErrInvalid, when one does not. RFC 5545 section 3.6.1 makes DTSTART
+// REQUIRED in a VEVENT unless the iCalendar object specifies METHOD, and RFC
+// 4791 section 4.1 forbids METHOD in a calendar object resource, so a stored
+// event always needs one. Other component types, such as VTODO, are not
+// checked. Validate is meant for writes: objects already stored are read
+// without it.
 func Validate(data []byte, allowed []string) (Info, error) {
 	if len(allowed) == 0 {
 		allowed = []string{"VEVENT"}
@@ -39,7 +48,7 @@ func Validate(data []byte, allowed []string) (Info, error) {
 		return Info{}, fmt.Errorf("%w: missing PRODID", ErrInvalid)
 	}
 	if cal.Prop("METHOD") != nil {
-		return Info{}, fmt.Errorf("%w: METHOD is not allowed", ErrInvalid)
+		return Info{}, fmt.Errorf("%w: METHOD is not allowed: %w", ErrInvalid, ErrRestriction)
 	}
 
 	var comps []*Component
@@ -54,8 +63,8 @@ func Validate(data []byte, allowed []string) (Info, error) {
 	kind := comps[0].Name
 	for _, c := range comps[1:] {
 		if c.Name != kind {
-			return Info{}, fmt.Errorf("%w: mixed components %s and %s",
-				ErrInvalid, contentline.Clip(kind), contentline.Clip(c.Name))
+			return Info{}, fmt.Errorf("%w: mixed components %s and %s: %w",
+				ErrInvalid, contentline.Clip(kind), contentline.Clip(c.Name), ErrRestriction)
 		}
 	}
 	ok := false
@@ -78,7 +87,17 @@ func Validate(data []byte, allowed []string) (Info, error) {
 		if i == 0 {
 			uid = p.Text()
 		} else if p.Text() != uid {
-			return Info{}, fmt.Errorf("%w: %q and %q", ErrUID, contentline.Clip(uid), contentline.Clip(p.Text()))
+			return Info{}, fmt.Errorf("%w: %q and %q: %w", ErrUID, contentline.Clip(uid), contentline.Clip(p.Text()), ErrRestriction)
+		}
+	}
+	if contentline.EqualFoldASCII(kind, "VEVENT") {
+		for _, c := range comps {
+			if p := c.Prop("DTSTART"); p == nil || strings.TrimSpace(p.Value) == "" {
+				if r := c.Prop("RECURRENCE-ID"); r != nil {
+					return Info{}, fmt.Errorf("%w: override %s", ErrMissingStart, contentline.Clip(r.Value))
+				}
+				return Info{}, fmt.Errorf("%w: master", ErrMissingStart)
+			}
 		}
 	}
 	return Info{UID: uid, Component: kind}, nil

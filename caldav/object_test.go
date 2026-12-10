@@ -159,14 +159,14 @@ func TestRoundTripBytes(t *testing.T) {
 	head := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
 	bodies := map[string]string{
 		"crlf":   string(event("a")),
-		"lf":     "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//t//EN\nBEGIN:VEVENT\nUID:b\nDTSTAMP:20260101T000000Z\nEND:VEVENT\nEND:VCALENDAR\n",
-		"mixed":  head + "BEGIN:VEVENT\nUID:c\r\nDTSTAMP:20260101T000000Z\nEND:VEVENT\r\nEND:VCALENDAR\n",
-		"folded": head + "BEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:A very long summary that is\r\n  folded\r\nDESCRIPTION:one\r\n\ttwo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-		"x-prop": head + "X-WR-CALNAME:Mine\r\nBEGIN:VEVENT\r\nUID:e\r\nDTSTAMP:20260101T000000Z\r\nX-CUSTOM;X-P=1:value\r\nX-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+		"lf":     "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//t//EN\nBEGIN:VEVENT\nUID:b\nDTSTAMP:20260101T000000Z\nDTSTART:20260102T100000Z\nEND:VEVENT\nEND:VCALENDAR\n",
+		"mixed":  head + "BEGIN:VEVENT\nUID:c\r\nDTSTAMP:20260101T000000Z\nDTSTART:20260102T100000Z\nEND:VEVENT\r\nEND:VCALENDAR\n",
+		"folded": head + "BEGIN:VEVENT\r\nUID:d\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nSUMMARY:A very long summary that is\r\n  folded\r\nDESCRIPTION:one\r\n\ttwo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+		"x-prop": head + "X-WR-CALNAME:Mine\r\nBEGIN:VEVENT\r\nUID:e\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nX-CUSTOM;X-P=1:value\r\nX-APPLE-TRAVEL-ADVISORY-BEHAVIOR:AUTOMATIC\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
 		"vtimezone": head + pragueZone + "BEGIN:VEVENT\r\nUID:f\r\nDTSTAMP:20260101T000000Z\r\n" +
 			"DTSTART;TZID=Europe/Prague:20260102T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
 		"nonl":      strings.TrimSuffix(string(event("g")), "\r\n"),
-		"non-ascii": head + "BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:Schöne Grüße 日本\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+		"non-ascii": head + "BEGIN:VEVENT\r\nUID:h\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nSUMMARY:Schöne Grüße 日本\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
 	}
 	for sn, mk := range storeFactories {
 		t.Run(sn, func(t *testing.T) {
@@ -400,7 +400,7 @@ func TestPutMapping(t *testing.T) {
 		if uid != "" {
 			s += "UID:" + uid + "\r\n"
 		}
-		return s + "DTSTAMP:20260101T000000Z\r\nEND:VEVENT\r\n"
+		return s + "DTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nEND:VEVENT\r\n"
 	}
 	todo := "BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20260101T000000Z\r\nEND:VTODO\r\n"
 	tests := []struct {
@@ -409,10 +409,10 @@ func TestPutMapping(t *testing.T) {
 		pre  string
 	}{
 		{"no uid", head + ev("") + "END:VCALENDAR\r\n", "valid-calendar-data"},
-		{"two uids", head + ev("one") + ev("two") + "END:VCALENDAR\r\n", "valid-calendar-data"},
-		{"method request", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nMETHOD:REQUEST\r\n" + ev("m") + "END:VCALENDAR\r\n", "valid-calendar-data"},
+		{"two uids", head + ev("one") + ev("two") + "END:VCALENDAR\r\n", "valid-calendar-object-resource"},
+		{"method request", "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\nMETHOD:REQUEST\r\n" + ev("m") + "END:VCALENDAR\r\n", "valid-calendar-object-resource"},
 		{"todo in an event calendar", head + todo + "END:VCALENDAR\r\n", "supported-calendar-component"},
-		{"mixed event and todo", head + ev("t1") + todo + "END:VCALENDAR\r\n", "valid-calendar-data"},
+		{"mixed event and todo", head + ev("t1") + todo + "END:VCALENDAR\r\n", "valid-calendar-object-resource"},
 		{"not icalendar", "hello world", "valid-calendar-data"},
 		{"empty", "", "valid-calendar-data"},
 		{"vcard", "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nEND:VCARD\r\n", "valid-calendar-data"},
@@ -429,6 +429,25 @@ func TestPutMapping(t *testing.T) {
 				f := newObjFixture(t, st, 1<<20)
 				wantPrecondition(t, f.do("PUT", "bad.ics", []byte(tt.body), icsType), 403, tt.pre)
 				f.wantAbsent(t, "bad.ics")
+			})
+		})
+	}
+}
+
+func TestPutEventWithoutStart(t *testing.T) {
+	head := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
+	master := "BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260102T100000Z\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n"
+	tests := map[string]string{
+		"master": head + "BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20260101T000000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+		"override": head + master + "BEGIN:VEVENT\r\nUID:s1\r\nDTSTAMP:20260101T000000Z\r\n" +
+			"RECURRENCE-ID:20260103T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			eachStore(t, func(t *testing.T, st store.Store) {
+				f := newObjFixture(t, st, 1<<20)
+				wantPrecondition(t, f.do("PUT", "nostart.ics", []byte(body), icsType), 403, "valid-calendar-data")
+				f.wantAbsent(t, "nostart.ics")
 			})
 		})
 	}

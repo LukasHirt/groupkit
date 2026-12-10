@@ -24,6 +24,14 @@ var (
 	ErrUnsupportedComponent = errors.New("ical: unsupported component")
 	// ErrUID reports a missing UID, or components with different UIDs.
 	ErrUID = errors.New("ical: missing or inconsistent UID")
+	// ErrMissingStart reports a VEVENT without a DTSTART. It wraps
+	// ErrInvalid.
+	ErrMissingStart = fmt.Errorf("%w: VEVENT without DTSTART", ErrInvalid)
+	// ErrRestriction marks data that breaks a restriction on calendar object
+	// resources in RFC 4791 section 4.1: a METHOD, components of different
+	// types, or different UIDs. The data may have other faults too. Errors
+	// that carry it also wrap ErrInvalid or ErrUID.
+	ErrRestriction = errors.New("ical: breaks a calendar object resource restriction")
 )
 
 // Property is one content line of a component. Name and parameter names are
