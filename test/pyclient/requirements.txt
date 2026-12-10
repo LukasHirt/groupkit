@@ -4,7 +4,7 @@
 
 # Test tooling only: the Python clients used by test/pyclient/accept.py.
 # Regenerate with pip-compile --generate-hashes from the pins below:
-#   caldav==3.7.0, vobject==0.9.9, requests==2.34.2, typing-extensions
+#   caldav==3.7.0, vobject==0.9.11, requests==2.34.2, typing-extensions
 # typing-extensions is listed because Python before 3.13 needs it.
 caldav==3.7.0 \
     --hash=sha256:41d052f535e3f3e733b84cc455b2f62145aa70097eb7e345697fbe451b5e3db7 \
@@ -765,6 +765,7 @@ tzdata==2026.6 \
     #   icalendar
     #   recurring-ical-events
     #   x-wr-timezone
+    #   vobject
 urllib3==2.8.0 \
     --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3 \
     --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
@@ -773,9 +774,9 @@ urllib3-future==2.25.909 \
     --hash=sha256:808319164a1b61bdbc4f5ed98b92c2f50e2f3b4866c1f1aeede5d530f3aa1b43 \
     --hash=sha256:8b3b6745513e087a1d20e4faecacd0db9864d48b56a91ffe0b2f68a4668eae32
     # via niquests
-vobject==0.9.9 \
-    --hash=sha256:0fbdb982065cf4d1843a5d5950c88510041c6de026bda49c3502721de1c6ac3d \
-    --hash=sha256:ac44e5d7e2079d84c1d52c50a615b9bec4b1ba958608c4c7fe40cbf33247b38e
+vobject==0.9.11 \
+    --hash=sha256:0ed9e53557c36eb87615105a29e4f5da71ec5e34ae0bb37886e3238c7f0a1e3f \
+    --hash=sha256:d2986fbbd1a1e948d4f6face826d88fbfe7fb29efa9bfd145e018b435e116a75
 wassima==2.1.5 \
     --hash=sha256:53d9a56cf55fc969f8cdd1993f8dc69f857d1c32229fb9084dc2b267044b6dde \
     --hash=sha256:b02c1985e527c9539396cc85b909857d810dafaaa318a30266e585a0e7135f54
