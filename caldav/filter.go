@@ -70,10 +70,9 @@ type filterCounts struct{ props, texts, params, needle int }
 // An unparsable time-range value is a *dav.Error with status 400; any other
 // error wraps errFilter or ical.ErrFilter (use filterError to answer them).
 //
-// Limitations: C:timezone and C:timezone-id in the query body, and the
-// expand, limit-recurrence-set, limit-freebusy-set and partial calendar-data
-// children of a calendar-data property, are not read. The full stored object
-// is returned and floating times are read in UTC. The match-type attribute of
+// Limitations: C:timezone and C:timezone-id in the query body are not read,
+// and floating times are read in UTC. The children of a calendar-data
+// property are read by dataRequestFromNode. The match-type attribute of
 // a text-match is not part of CalDAV and is ignored: the match is "contains".
 func parseCompFilter(n *dav.Node) (*ical.CompFilter, error) {
 	if n.Name != dav.CalFilter {

@@ -299,10 +299,11 @@ func TestQueryClientBodies(t *testing.T) {
 	}
 	r.must(t, 0, dav.CalendarData)
 
-	// Expand, limit-recurrence-set and partial calendar-data are ignored.
+	// Partial calendar-data is ignored, and expanding a single UTC event
+	// changes nothing.
 	partial := `<C:calendar-query ` + nsDecl + `><D:prop><D:getetag/><C:calendar-data>
 <C:expand start="20260301T000000Z" end="20260401T000000Z"/><C:comp name="VCALENDAR"><C:prop name="VERSION"/></C:comp>
-<C:limit-recurrence-set start="20260301T000000Z" end="20260401T000000Z"/></C:calendar-data></D:prop>` +
+</C:calendar-data></D:prop>` +
 		`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20260301T000000Z" end="20260401T000000Z"/></C:comp-filter></C:comp-filter></C:filter>` +
 		`<C:timezone>BEGIN:VCALENDAR</C:timezone></C:calendar-query>`
 	r = parseReply(t, f.report(calURL, partial))
@@ -1063,5 +1064,227 @@ func TestStoredEventWithoutStartIsStillServed(t *testing.T) {
 	wantStatus(t, rec, 207)
 	if !strings.Contains(rec.Body.String(), "SUMMARY:old") {
 		t.Errorf("multiget does not return old.ics: %q", rec.Body.String())
+	}
+}
+
+// recurringStored is a daily Prague event from 10 March 2026 with one
+// override inside 10-15 March and one outside.
+var recurringStored = wrapCal(pragueVTZ,
+	vev("DTSTART;"+prague+":20260310T090000", "DTEND;"+prague+":20260310T100000", "RRULE:FREQ=DAILY", "SUMMARY:Daily"),
+	vev("RECURRENCE-ID;"+prague+":20260312T090000", "DTSTART;"+prague+":20260312T140000",
+		"DTEND;"+prague+":20260312T150000", "SUMMARY:Moved"),
+	vev("RECURRENCE-ID;"+prague+":20260320T090000", "DTSTART;"+prague+":20260320T140000",
+		"DTEND;"+prague+":20260320T150000", "SUMMARY:Later"),
+)
+
+// dataQuery is a calendar-query without a filter that asks for
+// calendar-data with the given children.
+func dataQuery(dataInner string) string {
+	return `<?xml version="1.0"?><C:calendar-query ` + nsDecl + `><D:prop><D:getetag/><C:calendar-data>` +
+		dataInner + `</C:calendar-data></D:prop></C:calendar-query>`
+}
+
+// dataMultiget is a multiget of the given hrefs that asks for calendar-data
+// with the given children.
+func dataMultiget(dataInner string, hrefs ...string) string {
+	var b strings.Builder
+	for _, h := range hrefs {
+		b.WriteString(hrefEl(h))
+	}
+	return `<?xml version="1.0"?><C:calendar-multiget ` + nsDecl + `><D:prop><D:getetag/><C:calendar-data>` +
+		dataInner + `</C:calendar-data></D:prop>` + b.String() + `</C:calendar-multiget>`
+}
+
+const fiveDaysAttrs = ` start="20260310T000000Z" end="20260315T000000Z"`
+
+func TestReportExpandReturnsInstances(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "r.ics", recurringStored)
+	for name, body := range map[string]string{
+		"query":    dataQuery(`<C:expand` + fiveDaysAttrs + `/>`),
+		"multiget": dataMultiget(`<C:expand`+fiveDaysAttrs+`/>`, calURL+"r.ics"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parseReply(t, f.report(calURL, body))
+			data := r.must(t, 0, dav.CalendarData).Text
+			for _, bad := range []string{"RRULE", "TZID", "VTIMEZONE", "Later"} {
+				if strings.Contains(data, bad) {
+					t.Errorf("expanded data has %s:\n%s", bad, data)
+				}
+			}
+			if n := strings.Count(data, "BEGIN:VEVENT"); n != 5 {
+				t.Errorf("%d instances, want 5:\n%s", n, data)
+			}
+			for _, want := range []string{
+				"RECURRENCE-ID:20260310T080000Z", "RECURRENCE-ID:20260314T080000Z",
+				"RECURRENCE-ID:20260312T080000Z", "SUMMARY:Moved", "DTSTART:20260312T130000Z",
+			} {
+				if !strings.Contains(data, want) {
+					t.Errorf("expanded data lacks %q:\n%s", want, data)
+				}
+			}
+		})
+	}
+}
+
+func TestReportLimitRecurrenceSet(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "r.ics", recurringStored)
+	for name, body := range map[string]string{
+		"query":    dataQuery(`<C:limit-recurrence-set` + fiveDaysAttrs + `/>`),
+		"multiget": dataMultiget(`<C:limit-recurrence-set`+fiveDaysAttrs+`/>`, calURL+"r.ics"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parseReply(t, f.report(calURL, body))
+			data := r.must(t, 0, dav.CalendarData).Text
+			if strings.Contains(data, "Later") {
+				t.Errorf("an override outside the range came back:\n%s", data)
+			}
+			for _, want := range []string{"RRULE:FREQ=DAILY", "SUMMARY:Moved", "BEGIN:VTIMEZONE"} {
+				if !strings.Contains(data, want) {
+					t.Errorf("data lacks %q:\n%s", want, data)
+				}
+			}
+		})
+	}
+}
+
+func TestReportWithoutExpandReturnsStoredBytes(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "r.ics", recurringStored)
+	for name, body := range map[string]string{
+		"query":           dataQuery(""),
+		"multiget":        dataMultiget("", calURL+"r.ics"),
+		"comp is ignored": dataQuery(`<C:comp name="VCALENDAR"><C:allprop/><C:comp name="VEVENT"><C:prop name="UID"/></C:comp></C:comp>`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := parseReply(t, f.report(calURL, body))
+			if got := r.must(t, 0, dav.CalendarData).Text; got != recurringStored {
+				t.Errorf("data = %q, want the stored bytes", got)
+			}
+		})
+	}
+}
+
+func TestReportExpandBadRange(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "r.ics", recurringStored)
+	for _, el := range []string{"expand", "limit-recurrence-set"} {
+		for name, attrs := range map[string]string{
+			"no start":      ` end="20260315T000000Z"`,
+			"no end":        ` start="20260310T000000Z"`,
+			"local time":    ` start="20260310T000000" end="20260315T000000Z"`,
+			"date":          ` start="20260310" end="20260315T000000Z"`,
+			"end equal":     ` start="20260310T000000Z" end="20260310T000000Z"`,
+			"end before":    ` start="20260315T000000Z" end="20260310T000000Z"`,
+			"impossible":    ` start="20261310T000000Z" end="20270315T000000Z"`,
+			"empty element": ``,
+		} {
+			for kind, body := range map[string]string{
+				"query":    dataQuery(`<C:` + el + attrs + `/>`),
+				"multiget": dataMultiget(`<C:`+el+attrs+`/>`, calURL+"r.ics"),
+			} {
+				t.Run(el+"/"+name+"/"+kind, func(t *testing.T) {
+					if rec := f.report(calURL, body); rec.Code != http.StatusBadRequest {
+						t.Errorf("status %d, want 400; %s", rec.Code, rec.Body)
+					}
+				})
+			}
+		}
+	}
+	both := `<C:expand` + fiveDaysAttrs + `/><C:limit-recurrence-set` + fiveDaysAttrs + `/>`
+	if rec := f.report(calURL, dataQuery(both)); rec.Code != http.StatusBadRequest {
+		t.Errorf("expand with limit-recurrence-set: status %d, want 400", rec.Code)
+	}
+}
+
+func TestReportExpandUnexpandableObjectIs500Property(t *testing.T) {
+	f := newFixture(t)
+	f.put(t, "bad.ics", wrapCal(vev("DTSTART:20260310T090000Z", "RRULE:FREQ=SOMETIMES")))
+	r := parseReply(t, f.report(calURL, dataMultiget(`<C:expand`+fiveDaysAttrs+`/>`, calURL+"bad.ics")))
+	if r.find(t, 0, http.StatusInternalServerError, dav.CalendarData) == nil {
+		t.Errorf("calendar-data of an unexpandable object is not a 500 property: %v", r.props[0])
+	}
+	if r.find(t, 0, http.StatusOK, dav.GetETag) == nil {
+		t.Error("the other properties were lost")
+	}
+}
+
+// TestCalendarQueryAlarmTimeRange runs a VALARM time-range query (RFC 4791,
+// section 9.9) through the handler: each alarm is matched at its trigger
+// times, relative ones for every instance.
+func TestCalendarQueryAlarmTimeRange(t *testing.T) {
+	f := newFixture(t)
+	alarm := func(lines ...string) string {
+		return "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\n" + strings.Join(lines, "\r\n") + "\r\nEND:VALARM"
+	}
+	// 09:00Z, reminded at 08:45Z.
+	f.put(t, "single.ics", wrapCal(vev("UID:single", "DTSTART:20260310T090000Z", "DURATION:PT1H", alarm("TRIGGER:-PT15M"))))
+	// Sundays at 10:00 in Prague, reminded a day before at 10:00 on
+	// Saturday. For 29 March, the day summer time starts, that is 09:00Z
+	// on 28 March, 25 hours before.
+	f.put(t, "weekly.ics", wrapCal(pragueVTZ+vev("UID:weekly", "DTSTART;"+prague+":20260301T100000", "DURATION:PT1H",
+		"RRULE:FREQ=WEEKLY;BYDAY=SU", alarm("TRIGGER:-P1D"))))
+	// An absolute trigger, repeated three times an hour apart.
+	f.put(t, "absolute.ics", wrapCal(vev("UID:absolute", "DTSTART:20260601T090000Z",
+		alarm("TRIGGER;VALUE=DATE-TIME:20260310T060000Z", "REPEAT:3", "DURATION:PT1H"))))
+	f.put(t, "silent.ics", wrapCal(vev("UID:silent", "DTSTART:20260310T084500Z")))
+
+	alarmQuery := func(start, end string) string {
+		return query(`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:comp-filter name="VALARM"><C:time-range` +
+			trAttrs(start, end) + `/></C:comp-filter></C:comp-filter></C:comp-filter></C:filter>`)
+	}
+	tests := []struct {
+		name, start, end string
+		want             []string
+	}{
+		{"relative to a single event", "20260310T084500Z", "20260310T084600Z", []string{"single.ics"}},
+		{"a repetition", "20260310T085900Z", "20260310T090100Z", []string{"absolute.ics"}},
+		{"nominal day across the change of offset", "20260328T085900Z", "20260328T090100Z", []string{"weekly.ics"}},
+		{"exact 24 hours is not it", "20260328T075900Z", "20260328T080100Z", nil},
+		{"a later instance", "20260404T075900Z", "20260404T080100Z", []string{"weekly.ics"}},
+		{"open end", "20260601T000000Z", "", []string{"weekly.ics"}},
+		{"nothing", "20260310T100000Z", "20260310T110000Z", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := parseReply(t, f.report(calURL, alarmQuery(tt.start, tt.end)))
+			got := bases(r)
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCalendarQueryAlarmTooLarge checks that an object whose alarms take
+// too long to evaluate is not silently left out: the answer ends with a
+// 507 number-of-matches-within-limits for the collection (RFC 4791,
+// section 7.8).
+func TestCalendarQueryAlarmTooLarge(t *testing.T) {
+	f := newFixture(t)
+	alarm := func(lines ...string) string {
+		return "BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Soon\r\n" + strings.Join(lines, "\r\n") + "\r\nEND:VALARM"
+	}
+	f.put(t, "small.ics", wrapCal(vev("UID:small", "DTSTART:20260601T061500Z", alarm("TRIGGER:-PT15M"))))
+	// Daily from 2000 with daily repetitions for a century, counted on the
+	// Prague wall clock: each one is searched for every instance.
+	lines := []string{"UID:large", "DTSTART;" + prague + ":20000101T100000", "RRULE:FREQ=DAILY"}
+	for i := range 4 {
+		lines = append(lines, alarm(fmt.Sprintf("TRIGGER:PT%dS", i+1), "REPEAT:36000", "DURATION:P1D"))
+	}
+	f.put(t, "large.ics", wrapCal(pragueVTZ+vev(lines...)))
+	body := query(`<C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:comp-filter name="VALARM"><C:time-range` +
+		trAttrs("20260601T060000Z", "20260601T060100Z") + `/></C:comp-filter></C:comp-filter></C:comp-filter></C:filter>`)
+	r := parseReply(t, f.report(calURL, body))
+	resps := r.root.Kids(dav.ResponseEl)
+	if len(resps) != 2 || !strings.HasSuffix(resps[0].Child(dav.Href).Text, "/small.ics") {
+		t.Fatalf("responses %v, want small.ics and the 507", r.hrefs)
+	}
+	last := resps[1]
+	if last.Child(dav.Href).Text != calURL || !strings.Contains(last.Child(dav.Status).Text, "507") ||
+		last.Child(dav.ErrorEl).Child(dav.NumberOfMatchesWithinLimits) == nil {
+		t.Errorf("last response is not the 507: %v", r.hrefs)
 	}
 }

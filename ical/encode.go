@@ -21,6 +21,8 @@ const maxLineOctets = 75
 // semicolon or a colon is quoted. A double quote inside a parameter value is
 // dropped, since the syntax has no way to write one.
 //
+// A property with a Group is written as Group.Name, as it was read.
+//
 // Names and values are written as they are, so Encode on a parsed component
 // gives back the same tree when parsed again. A component built by hand has
 // to keep to the syntax itself: a name must be a token, and a value must not
@@ -43,6 +45,10 @@ func (c *Component) appendTo(b []byte) []byte {
 // line writes the property as one unfolded content line.
 func (p Property) line() string {
 	var sb strings.Builder
+	if p.Group != "" {
+		sb.WriteString(p.Group)
+		sb.WriteByte('.')
+	}
 	sb.WriteString(p.Name)
 	names := make([]string, 0, len(p.Params))
 	for n := range p.Params {

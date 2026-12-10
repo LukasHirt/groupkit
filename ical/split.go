@@ -44,7 +44,7 @@ func Split(data []byte) ([]Object, error) {
 
 	var top []Property
 	for _, p := range cal.Props {
-		if p.Name != "METHOD" {
+		if !p.is("METHOD") {
 			top = append(top, p)
 		}
 	}
@@ -130,7 +130,7 @@ func cloneProps(props []Property) []Property {
 	}
 	out := make([]Property, len(props))
 	for i, p := range props {
-		out[i] = Property{Name: p.Name, Value: p.Value}
+		out[i] = Property{Group: p.Group, Name: p.Name, Value: p.Value}
 		if p.Params != nil {
 			out[i].Params = make(map[string][]string, len(p.Params))
 			for k, v := range p.Params {

@@ -63,12 +63,8 @@ func (h *Handler) report(w http.ResponseWriter, r *http.Request, t target, owner
 
 // propRequestFromNode reads the property selection of a report body: a
 // DAV:prop, DAV:allprop (with an optional DAV:include) or DAV:propname child
-// of root. A body that selects nothing means allprop.
-//
-// Limitation: a C:calendar-data property may carry C:comp, C:expand and
-// C:limit-recurrence-set children, and content-type or version attributes,
-// to ask for a subset of the object or a conversion. They are ignored and
-// the stored bytes are returned whole.
+// of root. A body that selects nothing means allprop. What a
+// C:calendar-data property asks for is read by dataRequestFromNode.
 func propRequestFromNode(root *dav.Node) (dav.PropfindRequest, error) {
 	var req dav.PropfindRequest
 	if root.Child(dav.PropName) != nil {
@@ -85,6 +81,98 @@ func propRequestFromNode(root *dav.Node) (dav.PropfindRequest, error) {
 		req.Props, err = dav.PropNames(inc.Children)
 	}
 	return req, err
+}
+
+// dataRequest is what the C:calendar-data property of a calendaring report
+// asks for (RFC 4791, section 9.6). The zero value asks for the object as
+// stored.
+type dataRequest struct {
+	// expand and limit select C:expand (section 9.6.5) and
+	// C:limit-recurrence-set (section 9.6.6), over win.
+	expand, limit bool
+	win           ical.Range
+}
+
+// dataRequestFromNode reads the C:calendar-data property in the DAV:prop,
+// or the DAV:include of an allprop, of a calendar-query or
+// calendar-multiget body.
+//
+// Section 9.6 allows at most one of C:expand and C:limit-recurrence-set
+// ("(expand | limit-recurrence-set)?"). Both carry the required attributes
+// start and end, each "an iCalendar "date with UTC time"", and "The value
+// of the "end" attribute MUST be greater than the value of the "start"
+// attribute" (sections 9.6.5 and 9.6.6). A body that breaks any of this is a
+// 400: RFC 4791 names no precondition for a malformed calendar-data element
+// (CALDAV:valid-filter is defined for CALDAV:filter only, and a multiget has
+// no such precondition at all), and this is how a malformed C:time-range
+// value is answered too.
+//
+// Limitation: C:comp, C:limit-freebusy-set and the content-type and version
+// attributes are ignored. The whole object, or the whole expansion, is
+// returned, as iCalendar 2.0.
+func dataRequestFromNode(root *dav.Node) (dataRequest, error) {
+	var cd *dav.Node
+	for _, parent := range []*dav.Node{root.Child(dav.PropEl), root.Child(dav.Include)} {
+		if parent != nil {
+			if cd = parent.Child(dav.CalendarData); cd != nil {
+				break
+			}
+		}
+	}
+	if cd == nil {
+		return dataRequest{}, nil
+	}
+	expand, limit := cd.Kids(dav.CalExpand), cd.Kids(dav.CalLimitRecurrenceSet)
+	var dr dataRequest
+	var el *dav.Node
+	switch {
+	case len(expand)+len(limit) > 1:
+		return dataRequest{}, dav.BadRequest("calendar-data holds more than one expand or limit-recurrence-set")
+	case len(expand) == 1:
+		dr.expand, el = true, expand[0]
+	case len(limit) == 1:
+		dr.limit, el = true, limit[0]
+	default:
+		return dataRequest{}, nil
+	}
+	start, err := time.Parse(timeFormat, el.Attr("start"))
+	if err != nil {
+		return dataRequest{}, dav.BadRequest(el.Name.Local + " needs a UTC start")
+	}
+	end, err := time.Parse(timeFormat, el.Attr("end"))
+	if err != nil {
+		return dataRequest{}, dav.BadRequest(el.Name.Local + " needs a UTC end")
+	}
+	if !end.After(start) {
+		return dataRequest{}, dav.BadRequest(el.Name.Local + " must end after it starts")
+	}
+	dr.win = ical.Range{Start: explicitBound(start), End: explicitBound(end)}
+	return dr, nil
+}
+
+// apply returns the calendar data the request asks for, made from the
+// stored bytes.
+func (dr dataRequest) apply(data []byte) ([]byte, error) {
+	switch {
+	case dr.expand:
+		return ical.Expand(data, nil, dr.win)
+	case dr.limit:
+		return ical.LimitRecurrenceSet(data, nil, dr.win)
+	}
+	return data, nil
+}
+
+// calendarData returns the data function of objectResource for an object
+// whose stored bytes are data. A failure is logged and makes calendar-data
+// a 500 property of that object.
+func (h *Handler) calendarData(t target, name string, dr dataRequest, data []byte) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		out, err := dr.apply(data)
+		if err != nil {
+			h.log.Warn("cannot build calendar-data", "collection", t.calendar, "object", name, "error", errKind(err))
+		}
+		return out, err
+	}
 }
 
 // query answers a calendar-query report (RFC 4791 section 7.8). Objects are
@@ -107,6 +195,11 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 		dav.WriteErr(w, err)
 		return
 	}
+	dr, err := dataRequestFromNode(root)
+	if err != nil {
+		dav.WriteErr(w, err)
+		return
+	}
 	ref := h.calendarRef(owner, t.calendar)
 	// No data: only candidates that need filtering are read, one by one.
 	objs, err := h.store.ListObjects(r.Context(), ref, store.ListOptions{})
@@ -120,6 +213,9 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 	}
 
 	ctx := r.Context()
+	// incomplete is set when an object could not be matched within the
+	// limits of ical.Calendar.MatchFilter.
+	incomplete := false
 	wantData := !req.PropName && slices.Contains(req.Props, dav.CalendarData)
 	// candidate reads and filters one object. Data is read only when the
 	// filter or the response needs it, and then once: the response is built
@@ -143,8 +239,18 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 				return dav.Response{}, false
 			}
 			if flt != nil {
-				// Floating times are read in UTC.
-				ok, err := cal.Matches(flt, time.UTC)
+				// Floating times are read in UTC. MatchFilter also tests
+				// VALARM time ranges against the trigger times (RFC 4791,
+				// section 9.9).
+				ok, err := cal.MatchFilter(flt, ical.MatchOptions{Floating: time.UTC})
+				if errors.Is(err, ical.ErrMatchTooLarge) {
+					// Whether the object matches is unknown. RFC 4791,
+					// section 7.8, allows no silent omission: the answer
+					// ends with a 507, as when objects are left out.
+					h.log.Warn("calendar query too large for an object", "collection", t.calendar, "object", o.Name)
+					incomplete = true
+					return dav.Response{}, false
+				}
 				if err != nil {
 					// The filter was validated, so this is a fault.
 					h.log.Error("calendar query failed", "collection", t.calendar, "object", o.Name, "error", errKind(err))
@@ -155,7 +261,7 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 				}
 			}
 		}
-		res := h.objectResource(t.user, t.calendar, access, o, func() ([]byte, error) { return data, nil })
+		res := h.objectResource(t.user, t.calendar, access, o, h.calendarData(t, o.Name, dr, data))
 		return dav.PropFind(req, res), true
 	}
 
@@ -172,7 +278,7 @@ func (h *Handler) query(w http.ResponseWriter, r *http.Request, t target, owner 
 				return
 			}
 		}
-		if capped {
+		if capped || incomplete {
 			yield(truncated(h.calendarHref(t.user, t.calendar)))
 		}
 	}
@@ -209,6 +315,10 @@ func errKind(err error) string {
 		return "syntax"
 	case errors.Is(err, ical.ErrFilter):
 		return "filter"
+	case errors.Is(err, ical.ErrRecurrence):
+		return "recurrence"
+	case errors.Is(err, ical.ErrExpandTooLarge):
+		return "too large"
 	default:
 		return "failure"
 	}
@@ -224,6 +334,11 @@ func (h *Handler) multiget(w http.ResponseWriter, r *http.Request, t target, own
 		return
 	}
 	req, err := propRequestFromNode(root)
+	if err != nil {
+		dav.WriteErr(w, err)
+		return
+	}
+	dr, err := dataRequestFromNode(root)
 	if err != nil {
 		dav.WriteErr(w, err)
 		return
@@ -265,8 +380,7 @@ func (h *Handler) multiget(w http.ResponseWriter, r *http.Request, t target, own
 					return
 				}
 			default:
-				data := o.Data
-				res := h.objectResource(t.user, t.calendar, access, o, func() ([]byte, error) { return data, nil })
+				res := h.objectResource(t.user, t.calendar, access, o, h.calendarData(t, name, dr, o.Data))
 				if !yield(dav.PropFind(req, res)) {
 					return
 				}
