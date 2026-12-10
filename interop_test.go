@@ -257,7 +257,7 @@ func TestInteropReadWrite(t *testing.T) {
 	}
 	etags := map[string]string{}
 	for p, card := range cards {
-		ao, err := c.PutAddressObject(ctx, p, card)
+		ao, err := c.PutAddressObject(ctx, p, card, nil)
 		if err != nil {
 			t.Fatalf("PutAddressObject %s: %v", p, err)
 		}
@@ -324,7 +324,7 @@ func TestInteropReadWrite(t *testing.T) {
 
 	// Replace one: a new ETag.
 	ada := testCard("uid-ada", "Ada King")
-	ao, err = c.PutAddressObject(ctx, book+"ada.vcf", ada)
+	ao, err = c.PutAddressObject(ctx, book+"ada.vcf", ada, nil)
 	if err != nil {
 		t.Fatalf("PutAddressObject replace: %v", err)
 	}
@@ -333,7 +333,7 @@ func TestInteropReadWrite(t *testing.T) {
 	}
 
 	// Remove one; it is gone.
-	if err := c.RemoveAll(ctx, book+"charles.vcf"); err != nil {
+	if err := c.RemoveAll(ctx, book+"charles.vcf", nil); err != nil {
 		t.Fatalf("RemoveAll: %v", err)
 	}
 	if _, err := c.GetAddressObject(ctx, book+"charles.vcf"); err == nil {
@@ -350,7 +350,7 @@ func TestInteropReadWrite(t *testing.T) {
 	}
 
 	// Removing the whole address book.
-	if err := c.RemoveAll(ctx, book); err != nil {
+	if err := c.RemoveAll(ctx, book, nil); err != nil {
 		t.Fatalf("RemoveAll book: %v", err)
 	}
 	if _, books := discover(t, ctx, c); len(books) != 0 {
@@ -370,7 +370,7 @@ func TestInteropSync(t *testing.T) {
 	book := "/dav/addressbooks/alice/contacts/"
 
 	for _, n := range []string{"a", "b", "c"} {
-		if _, err := c.PutAddressObject(ctx, book+n+".vcf", testCard("uid-"+n, "Person "+n)); err != nil {
+		if _, err := c.PutAddressObject(ctx, book+n+".vcf", testCard("uid-"+n, "Person "+n), nil); err != nil {
 			t.Fatalf("PutAddressObject: %v", err)
 		}
 	}
@@ -402,13 +402,13 @@ func TestInteropSync(t *testing.T) {
 	}
 
 	// One added, one changed, one removed.
-	if _, err := c.PutAddressObject(ctx, book+"d.vcf", testCard("uid-d", "Person d")); err != nil {
+	if _, err := c.PutAddressObject(ctx, book+"d.vcf", testCard("uid-d", "Person d"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.PutAddressObject(ctx, book+"a.vcf", testCard("uid-a", "Person A")); err != nil {
+	if _, err := c.PutAddressObject(ctx, book+"a.vcf", testCard("uid-a", "Person A"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveAll(ctx, book+"b.vcf"); err != nil {
+	if err := c.RemoveAll(ctx, book+"b.vcf", nil); err != nil {
 		t.Fatal(err)
 	}
 	next, err := c.SyncCollection(ctx, book, &carddav.SyncQuery{SyncToken: first.SyncToken})

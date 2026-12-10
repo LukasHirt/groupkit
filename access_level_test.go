@@ -57,10 +57,10 @@ func TestClientSeesReadOnlyCollections(t *testing.T) {
 		if _, err := c.GetCalendarObject(ctx, work+"lunch.ics"); err != nil {
 			t.Errorf("GetCalendarObject: %v", err)
 		}
-		_, err = c.PutCalendarObject(ctx, work+"new.ics", decodeCal(t, utcEvent("new-1", "20260502T120000Z", "New")))
+		_, err = c.PutCalendarObject(ctx, work+"new.ics", decodeCal(t, utcEvent("new-1", "20260502T120000Z", "New")), nil)
 		forbidden(t, "PutCalendarObject", err)
-		forbidden(t, "RemoveAll(object)", c.RemoveAll(ctx, work+"lunch.ics"))
-		forbidden(t, "RemoveAll(calendar)", c.RemoveAll(ctx, work))
+		forbidden(t, "RemoveAll(object)", c.RemoveAll(ctx, work+"lunch.ics", nil))
+		forbidden(t, "RemoveAll(calendar)", c.RemoveAll(ctx, work, nil))
 		if _, err := c.GetCalendarObject(ctx, work+"lunch.ics"); err != nil {
 			t.Errorf("the object is gone after a refused delete: %v", err)
 		}
@@ -76,9 +76,9 @@ func TestClientSeesReadOnlyCollections(t *testing.T) {
 		if _, err := c.GetAddressObject(ctx, contacts+"ada.vcf"); err != nil {
 			t.Errorf("GetAddressObject: %v", err)
 		}
-		_, err := c.PutAddressObject(ctx, contacts+"new.vcf", testCard("new", "New"))
+		_, err := c.PutAddressObject(ctx, contacts+"new.vcf", testCard("new", "New"), nil)
 		forbidden(t, "PutAddressObject", err)
-		forbidden(t, "RemoveAll(object)", c.RemoveAll(ctx, contacts+"ada.vcf"))
-		forbidden(t, "RemoveAll(address book)", c.RemoveAll(ctx, contacts))
+		forbidden(t, "RemoveAll(object)", c.RemoveAll(ctx, contacts+"ada.vcf", nil))
+		forbidden(t, "RemoveAll(address book)", c.RemoveAll(ctx, contacts, nil))
 	})
 }

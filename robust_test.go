@@ -87,11 +87,11 @@ func TestSurvivesRestart(t *testing.T) {
 	ts := startBasicServer(t, st)
 	c := cardClient(t, ts.URL+"/dav/", "alice")
 	for _, n := range []string{"anna", "anton", "bert"} {
-		if _, err := c.PutAddressObject(ctx, contactsHref+n+".vcf", testCard("uid-"+n, "Name "+n)); err != nil {
+		if _, err := c.PutAddressObject(ctx, contactsHref+n+".vcf", testCard("uid-"+n, "Name "+n), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := c.RemoveAll(ctx, contactsHref+"bert.vcf"); err != nil {
+	if err := c.RemoveAll(ctx, contactsHref+"bert.vcf", nil); err != nil {
 		t.Fatal(err)
 	}
 	before := queryNames(t, ctx, c, "an")
@@ -133,10 +133,10 @@ func TestSurvivesRestart(t *testing.T) {
 		t.Errorf("sync after restart = %+v, token before %q", same, sync1.SyncToken)
 	}
 	// Changes after the restart are all it reports.
-	if _, err := c.PutAddressObject(ctx, contactsHref+"carl.vcf", testCard("uid-carl", "Name carl")); err != nil {
+	if _, err := c.PutAddressObject(ctx, contactsHref+"carl.vcf", testCard("uid-carl", "Name carl"), nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.RemoveAll(ctx, contactsHref+"anton.vcf"); err != nil {
+	if err := c.RemoveAll(ctx, contactsHref+"anton.vcf", nil); err != nil {
 		t.Fatal(err)
 	}
 	next, err := c.SyncCollection(ctx, contactsHref, &carddav.SyncQuery{SyncToken: sync1.SyncToken})
@@ -174,7 +174,7 @@ func TestOneBadObjectDoesNotBreakAnything(t *testing.T) {
 
 	good := []string{contactsHref + "one.vcf", contactsHref + "two-good.vcf"}
 	for i, p := range good {
-		if _, err := c.PutAddressObject(ctx, p, testCard("uid-good-"+string(rune('a'+i)), "One Good")); err != nil {
+		if _, err := c.PutAddressObject(ctx, p, testCard("uid-good-"+string(rune('a'+i)), "One Good"), nil); err != nil {
 			t.Fatal(err)
 		}
 	}

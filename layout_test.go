@@ -144,7 +144,7 @@ func TestUsersSegmentAddressBooks(t *testing.T) {
 	}
 	book := home + "friends/"
 	for _, n := range []string{"a", "b"} {
-		if _, err := c.PutAddressObject(ctx, book+n+".vcf", testCard("uid-"+n, "Person "+n)); err != nil {
+		if _, err := c.PutAddressObject(ctx, book+n+".vcf", testCard("uid-"+n, "Person "+n), nil); err != nil {
 			t.Fatalf("PutAddressObject: %v", err)
 		}
 	}
@@ -176,7 +176,7 @@ func TestUsersSegmentAddressBooks(t *testing.T) {
 	if paths := objPaths(first.Updated); !slices.Equal(paths, []string{book + "a.vcf", book + "b.vcf"}) {
 		t.Errorf("sync updated = %v", paths)
 	}
-	if err := c.RemoveAll(ctx, book+"a.vcf"); err != nil {
+	if err := c.RemoveAll(ctx, book+"a.vcf", nil); err != nil {
 		t.Fatal(err)
 	}
 	next, err := c.SyncCollection(ctx, book, &carddav.SyncQuery{SyncToken: first.SyncToken})
@@ -186,7 +186,7 @@ func TestUsersSegmentAddressBooks(t *testing.T) {
 	if !slices.Equal(next.Deleted, []string{book + "a.vcf"}) {
 		t.Errorf("sync deleted = %v", next.Deleted)
 	}
-	if err := c.RemoveAll(ctx, book); err != nil {
+	if err := c.RemoveAll(ctx, book, nil); err != nil {
 		t.Fatalf("RemoveAll book: %v", err)
 	}
 	if _, err := c.GetAddressObject(ctx, book+"b.vcf"); err == nil {
@@ -235,7 +235,7 @@ func TestUsersSegmentCalendars(t *testing.T) {
 		t.Fatalf("calendars = %+v", cals)
 	}
 	cal := cals[0].Path
-	if _, err := c.PutCalendarObject(ctx, cal+"e1.ics", decodeCal(t, utcEvent("e1", "20260301T090000Z", "One"))); err != nil {
+	if _, err := c.PutCalendarObject(ctx, cal+"e1.ics", decodeCal(t, utcEvent("e1", "20260301T090000Z", "One")), nil); err != nil {
 		t.Fatalf("PutCalendarObject: %v", err)
 	}
 	got, err := c.MultiGetCalendar(ctx, cal, &caldav.CalendarMultiGet{
