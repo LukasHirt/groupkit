@@ -90,9 +90,11 @@ cal = step(
 if cal is None:
     sys.exit(1)
 
+# The server may hold other collections for the user, such as a task list,
+# so the listing is compared with what was there before.
 step("created calendar is listed",
      lambda: sorted(c.get_display_name() for c in principal.calendars()),
-     expect=["Check", "Personal"])
+     expect=sorted((names or []) + ["Check"]))
 step("save an event", lambda: cal.save_event(EVENT.format(uid="one@example", summary="One")))
 step("save a recurring event", lambda: cal.save_event(WEEKLY))
 step("list events", lambda: len(cal.events()), expect=2)
@@ -126,8 +128,8 @@ step("delete an event", lambda: cal.event_by_uid("weekly@example").delete() or T
 step("list events after the delete", lambda: len(cal.events()), expect=2)
 step("delete the calendar", lambda: cal.delete() or True)
 step("deleted calendar is gone",
-     lambda: [c.get_display_name() for c in principal.calendars()],
-     expect=["Personal"])
+     lambda: sorted(c.get_display_name() for c in principal.calendars()),
+     expect=sorted(names or []))
 
 if failures:
     print("FAILED:", ", ".join(failures))
