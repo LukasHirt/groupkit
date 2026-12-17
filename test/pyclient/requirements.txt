@@ -770,9 +770,9 @@ urllib3==2.8.0 \
     --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3 \
     --hash=sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63
     # via requests
-urllib3-future==2.25.909 \
-    --hash=sha256:808319164a1b61bdbc4f5ed98b92c2f50e2f3b4866c1f1aeede5d530f3aa1b43 \
-    --hash=sha256:8b3b6745513e087a1d20e4faecacd0db9864d48b56a91ffe0b2f68a4668eae32
+urllib3-future==2.25.911 \
+    --hash=sha256:515d1829ae4b4b26d6e63c8a263fc30432c17457e5b9162d00e7d7dbee177639 \
+    --hash=sha256:d50302ee6561791f11a256699296d7e3d1718b635d2583a051da9d83ee3217f0
     # via niquests
 vobject==0.9.11 \
     --hash=sha256:0ed9e53557c36eb87615105a29e4f5da71ec5e34ae0bb37886e3238c7f0a1e3f \
